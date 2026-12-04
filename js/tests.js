@@ -5,6 +5,8 @@ import {
   aaOfCodon, codonsOf, createGenerator, translate,
 } from "./questions.js";
 import { setLang, LANGS, t } from "./i18n.js";
+import { createSprint } from "./sprint.js";
+import * as store from "./store.js";
 
 const aas = await (await fetch("data/amino_acids.json")).json();
 const out = document.getElementById("out");
@@ -268,6 +270,111 @@ for (const lesson of geneticLessons) {
   check(count(["scan", "dnatrap"]) >= 3, `the start lesson should scan sequences at least 3 times, got ${count(["scan", "dnatrap"])}`);
   check(count(["mini", "shift"]) >= 3, `the start lesson should translate at least 3 times, got ${count(["mini", "shift"])}`);
   check(new Set(round.map(q => q.kind)).size >= 4, "a round of ten must use at least four formats");
+}
+
+// --- letter sprint: goes through every code, repeats mistakes later --------------------------
+{
+  const letters = aas.map(a => a.one);
+  for (let run = 0; run < 200; run++) {
+    const game = createSprint({ letters });
+    const solved = new Set(), log = [];
+    let missedAt = null, target = null;
+    for (let step = 0; !game.finished() && step < 500; step++) {
+      const now = game.current();
+      log.push(now);
+      if (step === 3) {
+        target = now; missedAt = log.length;
+        check(game.answer("?").result === "wrong", "a wrong key must be reported");
+        check(game.answer("?").result === "still" && game.current() === now, "the sprint must wait for the right key");
+        check(game.answer(now.toLowerCase()).result === "corrected", "the right key must release the question");
+        check(game.current() !== now, "a mistake must not come back immediately");
+      } else {
+        check(game.answer(now).result === "correct", "the right key must be accepted");
+        solved.add(now);
+      }
+    }
+    check(game.finished() && solved.size === 20 && game.done() === 20, "a sprint must end with all 20 answered correctly");
+    const gap = log.indexOf(target, missedAt) - missedAt;
+    check(gap >= 2 && gap <= 4, `a mistake must come back after 2-4 questions, came after ${gap}`);
+    check(game.mistakes() === 1 && game.missed().join() === target && game.firstTryCorrect() === 19, "mistakes must be counted");
+  }
+  const firsts = new Set(Array.from({ length: 200 }, () => createSprint({ letters }).current()));
+  check(firsts.size > 10, `the order must be random, only ${firsts.size} different first questions`);
+  for (const lang of LANGS) {
+    setLang(lang);
+    check(t("sprint_fix", { one: "A", three: "Ala" }).includes("Ala") && t("tool_sprint") !== "tool_sprint", `sprint texts missing in ${lang}`);
+  }
+  setLang("en");
+}
+
+// --- saved progress (js/store.js) -------------------------------------------------------------
+{
+  const KEY = "biocore.aminoacids.v2", DAY = 86400000;
+  const original = localStorage.getItem(KEY), realNow = Date.now;
+  try {
+    store.reset();
+    check(store.strength("A") === 0 && !store.seen("A") && !store.isDue("A"), "an unseen amino acid has no strength");
+    for (let i = 0; i < 7; i++) store.recordAnswer(["A"], true);
+    check(store.strength("A") === 5, "strength must stop at 5");
+    store.recordAnswer(["A"], false);
+    check(store.strength("A") === 4, "a wrong answer takes one point");
+    for (let i = 0; i < 7; i++) store.recordAnswer(["A"], false);
+    check(store.strength("A") === 0 && store.isDue("A"), "strength must stop at 0 and be due at once");
+    store.recordAnswer(["W", "W"], true);
+    check(store.strength("W") === 1, "one question counts an amino acid once");
+    for (const [s, days] of [[1, 1], [2, 2], [3, 4], [4, 8], [5, 16]]) {
+      while (store.strength("K") < s) store.recordAnswer(["K"], true);
+      const answered = realNow();
+      Date.now = () => answered + days * DAY - 60000;
+      check(!store.isDue("K"), `strength ${s} must not be due before ${days} days`);
+      Date.now = () => answered + days * DAY + 60000;
+      check(store.isDue("K"), `strength ${s} must be due after ${days} days`);
+      Date.now = realNow;
+    }
+
+    store.reset();
+    store.addXp(150);
+    check(store.level() === 1 && store.todayXp() === 150 && store.currentStreak() === 1, "XP, level and first streak day");
+    store.addXp(50);
+    check(store.level() === 2 && store.levelProgress() === 0 && store.currentStreak() === 1, "level 2 at 200 XP, one streak day per day");
+    store.set("lastDay", store.dayKey(new Date(realNow() - DAY)));
+    store.set("streak", 3);
+    check(store.currentStreak() === 3, "a streak survives until the end of the next day");
+    store.addXp(1);
+    check(store.currentStreak() === 4, "practising the next day extends the streak");
+    store.set("lastDay", store.dayKey(new Date(realNow() - 3 * DAY)));
+    check(store.currentStreak() === 0, "a missed day ends the streak");
+
+    store.completeLesson("x", 3);
+    store.completeLesson("x", 1);
+    check(store.lessonDone("x") && store.lessonStars("x") === 3, "the best number of stars is kept");
+    check(store.finishSprint(30000) === false && store.finishSprint(40000) === false && store.get().sprint.best === 30000,
+      "a slower round does not replace the best time");
+    check(store.finishSprint(20000) === true && store.get().sprint.best === 20000, "a faster round is a new record");
+
+    store.set("lang", "sk"); store.set("theme", "light"); store.setModule("genetic");
+    store.reset();
+    const st = store.get();
+    check(st.xp === 0 && !store.lessonDone("x") && st.sprint.best === null && Object.keys(st.aa).length === 0, "reset clears progress");
+    check(st.lang === "sk" && st.theme === "light" && store.getModule() === "genetic", "reset keeps the settings");
+
+    store.addXp(70);
+    const kept = localStorage.getItem(KEY);
+    store.reset();
+    localStorage.setItem(KEY, kept);
+    store.load();
+    check(store.get().xp === 70, "saved progress is read back");
+    localStorage.setItem(KEY, JSON.stringify({ xp: 5, activeModule: "nonsense" }));
+    store.load();
+    check(store.get().xp === 5 && store.get().sprint.best === null && store.getModule() === "amino", "old or odd saved data is completed");
+    localStorage.setItem(KEY, "not json");
+    let threw = false;
+    try { store.load(); } catch (e) { threw = true; }
+    check(!threw, "damaged saved data must not break the app");
+  } finally {
+    Date.now = realNow;
+    original === null ? localStorage.removeItem(KEY) : localStorage.setItem(KEY, original);
+  }
 }
 
 const summary = `${failures.length ? "FAIL" : "PASS"}: ${checks} checks, ${kinds.size} question kinds (${[...kinds].sort().join(", ")})`;

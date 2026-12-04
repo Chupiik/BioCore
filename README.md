@@ -23,6 +23,8 @@ BioCore connects the two using modern learning science (spaced repetition, activ
 
 * Spaced Repetition Quizzes: type the one-letter or three-letter code instead of just clicking multiple choice.
 
+* Letter sprint: a name appears and you press its one-letter code against the clock. A round goes through all 20; the order is random, and a missed one comes back a few questions later. The best time is saved in the browser.
+
 * Visualisations & Structures: "Spot the difference" drills for highly similar chemical structures using dynamic 2D drawings.
 
 * Conservative Mutation Challenge: users must swap an amino acid for one with identical biochemical properties (aliphatic, aromatic, acidic, etc.) to maintain protein stability.
@@ -123,3 +125,8 @@ We know the output is right when it matches trusted references:
 
 A table of the 20 amino acids (name, codes, class, charge, codons) checked against the references above,
 and a simple command-line quiz: "one-letter code → name".
+
+## Testing
+
+Run all automatic tests (needs Google Chrome and internet): `.venv/bin/python run_tests.py`.
+What they cover, and a checklist for testing by hand, is in [TESTING.md](TESTING.md).

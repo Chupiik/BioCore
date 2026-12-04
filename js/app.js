@@ -5,16 +5,18 @@ import {
   codonsOf, createGenerator, prettyFormula, translate,
 } from "./questions.js";
 import { drawStructure } from "./structure.js";
+import { createSprint } from "./sprint.js";
 
 const app = document.getElementById("app");
 const XP_CORRECT = 10;
 const XP_RETRY = 4;
 const ROUND_SIZE = 10;
+const XP_SPRINT = 2;            // per amino acid answered right at the first try
 const NODE_OFFSETS = [0, 36, 60, 36, 0, -36, -60, -36];
 
 let aas = [];
 let byOne = {};             // one-letter code -> amino acid record (filled by init)
-let view = "home";          // home | lesson | result | wheel | translate
+let view = "home";          // home | lesson | result | wheel | translate | sprint
 let session = null;
 let ui = null;              // handlers of the question on screen (used by the keyboard)
 
@@ -208,21 +210,21 @@ function path() {
     }));
 }
 
-// entry points to the interactive tools of the genetic code module
+// entry points to the interactive tools of the active module
 function toolsBlock() {
   const card = (iconName, titleKey, descKey, onClick) => h("button", { class: "toolcard", onclick: onClick },
     h("span", { class: "toolcard-icon" }, icon(iconName, 22)),
     h("div", {}, h("b", {}, t(titleKey)), h("span", { class: "muted" }, t(descKey))));
   return h("section", { class: "block" }, h("h2", {}, t("tools")),
-    h("div", { class: "toolcards" },
-      card("wheel", "tool_wheel", "tool_wheel_d", openWheel),
-      card("dna", "tool_translate", "tool_translate_d", openTranslate)));
+    h("div", { class: "toolcards" }, isGenetic()
+      ? [card("wheel", "tool_wheel", "tool_wheel_d", openWheel), card("dna", "tool_translate", "tool_translate_d", openTranslate)]
+      : card("bolt", "tool_sprint", "tool_sprint_d", openSprint)));
 }
 
 function renderHome() {
   window.scrollTo(0, 0);
   app.replaceChildren(h("div", { class: "page" }, header(), goalCard(),
-    isGenetic() ? toolsBlock() : collection(), path(),
+    toolsBlock(), isGenetic() ? null : collection(), path(),
     h("footer", { class: "foot" }, h("p", { class: "muted" }, t(isGenetic() ? "sourcesGenetic" : "sources")),
       h("button", { class: "link", onclick: () => { if (confirm(t("resetConfirm"))) { store.reset(); render(); } } }, t("reset")))));
 }
@@ -673,17 +675,105 @@ function renderTranslate() {
       nav, actions, protein)));
 }
 
+// --- amino acids: letter sprint ----------------------------------------------------------------------
+let sprint = null;                     // { game, started, time, flash, record }
+let sprintTimer = null;
+
+const formatTime = ms => {
+  const s = ms / 1000;
+  return s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
+};
+const stopSprintTimer = () => { clearInterval(sprintTimer); sprintTimer = null; };
+
+function openSprint() {
+  stopSprintTimer();
+  const game = createSprint({ letters: aas.map(a => a.one) });
+  sprint = { game, started: performance.now(), time: null, flash: false, record: false };
+  sprintTimer = setInterval(() => {
+    const el = document.getElementById("sp-time");
+    if (el) el.textContent = formatTime(performance.now() - sprint.started);
+  }, 100);
+  view = "sprint";
+  window.scrollTo(0, 0);
+  render();
+}
+
+function pressSprint(key) {
+  const { game } = sprint;
+  const res = game.answer(key);
+  if (!res) return;
+  if (res.first) {
+    const correct = res.result === "correct";
+    store.recordAnswer([res.target], correct);
+    if (correct) store.addXp(XP_SPRINT);
+  }
+  sprint.flash = res.result === "correct";
+  if (game.finished()) {
+    stopSprintTimer();
+    sprint.time = performance.now() - sprint.started;
+    sprint.record = store.finishSprint(sprint.time);
+  }
+  render();
+}
+
+function renderSprint() {
+  const { game } = sprint;
+  const head = toolHeader("tool_sprint", "sprint_sub");
+  const best = store.get().sprint.best;
+
+  if (game.finished()) {
+    const missed = game.missed();
+    const stat = (value, label) => h("div", {}, h("b", {}, value), h("span", { class: "muted" }, t(label)));
+    return app.replaceChildren(h("div", { class: "page" }, head,
+      h("section", { class: "block sp-end" },
+        h("h2", {}, sprint.record ? t("sprint_record") : t("sprint_done")),
+        h("div", { class: "result-stats" },
+          stat(formatTime(sprint.time), "sprint_time"), stat(formatTime(best), "sprint_best"),
+          stat(`${Math.round(100 * game.firstTryCorrect() / game.total)}%`, "accuracy")),
+        missed.length
+          ? h("div", { class: "block" }, h("p", { class: "muted" }, t("sprint_missed")),
+            h("div", { class: "codonchips" }, missed.map(one => h("span", { class: "codonchip" }, `${one} · ${nameOf(byOne[one])}`))))
+          : h("p", {}, t("sprint_clean")),
+        h("div", { class: "result-actions" },
+          h("button", { class: "btn primary big", onclick: openSprint }, t("again")),
+          h("button", { class: "btn big", onclick: backHome }, t("toPath"))))));
+  }
+
+  const a = byOne[game.current()];
+  const wrong = game.correcting();
+  app.replaceChildren(h("div", { class: "page" }, head,
+    h("section", { class: "block" },
+      h("div", { class: "chips sp-stats" },
+        h("span", { class: "chip" }, h("b", {}, `${game.done()} / ${game.total}`)),
+        h("span", { class: "chip" }, h("b", {}, String(game.mistakes())), h("span", { class: "muted" }, t("sprint_mistakes"))),
+        best ? h("span", { class: "chip" }, h("span", { class: "muted" }, t("sprint_best")), h("b", {}, formatTime(best))) : null),
+      h("div", { class: "bar sp-bar" }, h("i", { style: `width:${100 * game.done() / game.total}%` })),
+      h("div", { class: "sp-time", id: "sp-time", role: "timer", "aria-label": t("sprint_time") }, formatTime(performance.now() - sprint.started)),
+      h("div", { class: `sp-card${wrong ? " bad" : sprint.flash ? " good" : ""}`, role: "status", "aria-live": "polite" },
+        h("b", { class: "sp-name" }, nameOf(a)),
+        wrong ? h("span", { class: "sp-fix" }, t("sprint_fix", { one: a.one, three: a.three }))
+          : h("span", { class: "muted" }, t("pressKey"))),
+      h("div", { class: "pad" }, Object.keys(byOne).sort().map(one => h("button", { class: "padkey", onclick: () => pressSprint(one) }, one))))));
+}
+
 // --- main -----------------------------------------------------------------------------------------------------
 function render() {
+  if (view !== "sprint") stopSprintTimer();
   if (view === "lesson" && session) renderLesson();
   else if (view === "result" && session) renderResult();
   else if (view === "wheel") renderWheel();
   else if (view === "translate") renderTranslate();
+  else if (view === "sprint") renderSprint();
   else renderHome();
 }
 
 function onKey(e) {
   if (view === "wheel" || view === "translate") { if (e.key === "Escape") backHome(); return; }
+  if (view === "sprint") {
+    if (e.key === "Escape") backHome();
+    else if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat && /^[a-z]$/i.test(e.key)) pressSprint(e.key.toUpperCase());
+    return;
+  }
   if (view !== "lesson" || !ui || e.metaKey || e.ctrlKey) return;
   if (e.key === "Enter") { e.preventDefault(); ui.enter(); }
   else if (/^[1-9]$/.test(e.key) && e.target.tagName !== "INPUT") ui.digit(Number(e.key));

@@ -49,6 +49,11 @@ const STRINGS = {
 
     // --- modules ---
     mod_amino: "Amino acids", mod_genetic: "Genetic code", modules: "Modules", back: "Back", tools: "Tools",
+    // --- letter sprint ---
+    tool_sprint: "Letter sprint", tool_sprint_d: "A name appears, you press its one-letter code. All 20 against the clock; mistakes come back.",
+    sprint_sub: "Press the one-letter code as fast as you can", sprint_fix: "It is {one} ({three}). Press {one} to go on.",
+    sprint_mistakes: "mistakes", sprint_time: "Time", sprint_best: "Best", sprint_done: "All 20 done!", sprint_record: "New best time!",
+    sprint_missed: "Your mistakes:", sprint_clean: "No mistakes.",
     // --- genetic code: units and lessons ---
     g1: "Start and stop", g1d: "AUG and the three stop codons — the only codons worth memorising",
     g2: "Mutations and wobble", g2d: "What a base change does to the protein: silent, missense, nonsense, frameshift",
@@ -162,6 +167,11 @@ const STRINGS = {
 
     // --- modules ---
     mod_amino: "Aminokyseliny", mod_genetic: "Genetický kód", modules: "Moduly", back: "Zpět", tools: "Nástroje",
+    // --- letter sprint ---
+    tool_sprint: "Rychlá písmenka", tool_sprint_d: "Objeví se název, stiskni jeho jednopísmenný kód. Všech 20 na čas, chyby se vracejí.",
+    sprint_sub: "Co nejrychleji stiskni jednopísmenný kód", sprint_fix: "Správně je {one} ({three}). Pro pokračování stiskni {one}.",
+    sprint_mistakes: "chyby", sprint_time: "Čas", sprint_best: "Rekord", sprint_done: "Všech 20 hotovo!", sprint_record: "Nový rekord!",
+    sprint_missed: "Tvoje chyby:", sprint_clean: "Bez chyby.",
     // --- genetic code: units and lessons ---
     g1: "Start a stop", g1d: "AUG a tři stop kodony – jediné kodony, které se vyplatí znát zpaměti",
     g2: "Mutace a wobble", g2d: "Co udělá změna báze s proteinem: tichá, missense, nonsense a posunová mutace",
@@ -274,6 +284,11 @@ const STRINGS = {
 
     // --- modules ---
     mod_amino: "Aminokyseliny", mod_genetic: "Genetický kód", modules: "Moduly", back: "Späť", tools: "Nástroje",
+    // --- letter sprint ---
+    tool_sprint: "Rýchle písmenká", tool_sprint_d: "Objaví sa názov, stlač jeho jednopísmenový kód. Všetkých 20 na čas, chyby sa vracajú.",
+    sprint_sub: "Čo najrýchlejšie stlač jednopísmenový kód", sprint_fix: "Správne je {one} ({three}). Pokračuj stlačením {one}.",
+    sprint_mistakes: "chyby", sprint_time: "Čas", sprint_best: "Rekord", sprint_done: "Všetkých 20 hotovo!", sprint_record: "Nový rekord!",
+    sprint_missed: "Tvoje chyby:", sprint_clean: "Bez chyby.",
     // --- genetic code: units and lessons ---
     g1: "Štart a stop", g1d: "AUG a tri stop kodóny – jediné kodóny, ktoré sa oplatí vedieť naspamäť",
     g2: "Mutácie a wobble", g2d: "Čo urobí zmena bázy s proteínom: tichá, missense, nonsense a posunová mutácia",

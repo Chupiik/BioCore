@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BioCore click-through</title>
+<style>body { font: 14px/1.5 ui-monospace, Menlo, monospace; padding: 16px; } iframe { width: 900px; height: 700px; border: 1px solid #999; }</style>
+</head>
+<body>
+<h1>BioCore click-through test</h1>
+<p>Open through a local server (python3 -m http.server) and go to /e2e.html. Needs internet for TP53.
+Keep other BioCore tabs closed while it runs. Your saved progress is backed up and restored.</p>
+<pre id="out">running…</pre>
+<iframe id="app-frame" title="app under test"></iframe>
+<script type="module" src="js/e2e.js"></script>
+</body>
+</html>

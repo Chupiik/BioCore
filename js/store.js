@@ -15,6 +15,7 @@ const fresh = () => ({
   // one-letter amino acid code ("K") or three-letter codon ("AUG") -> { s: strength 0-5, t: time last answered }
   aa: {},
   lessons: {},   // lesson id -> { stars }
+  sprint: { best: null },   // letter sprint: best time in ms
 });
 
 let state = fresh();
@@ -89,4 +90,13 @@ export const lessonStars = id => state.lessons[id]?.stars ?? 0;
 export function completeLesson(id, stars) {
   state.lessons[id] = { stars: Math.max(stars, lessonStars(id)) };
   save();
+}
+
+// --- letter sprint -------------------------------------------------------------------------------
+// stores a finished round; returns true if it beat an earlier best time
+export function finishSprint(ms) {
+  const { best } = state.sprint;
+  state.sprint = { best: best == null ? ms : Math.min(best, ms) };
+  save();
+  return best != null && ms < best;
 }
