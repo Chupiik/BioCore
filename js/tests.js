@@ -1,12 +1,14 @@
 // Generates many rounds in every language and checks the invariants a quiz must have:
 // exactly one correct option, no duplicate options, answers that match the data table.
 import {
-  AMINO_UNITS, GENETIC_UNITS, CODONS, GENETIC_CODE, STOP_CODONS, START_CODON,
-  aaOfCodon, codonsOf, createGenerator, translate,
-} from "./questions.js";
-import { setLang, LANGS, t } from "./i18n.js";
-import { createSprint } from "./sprint.js";
-import * as store from "./store.js";
+  AMINO_UNITS, GENETIC_UNITS, CODONS, GENETIC_CODE, PROPERTY_IDS, STOP_CODONS, START_CODON,
+  aaOfCodon, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics, translate,
+} from "./questions.js?v=20261206a";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206a";
+import { parseTailoredQuestions } from "./ai.js?v=20261206a";
+import { createSprint } from "./sprint.js?v=20261206a";
+import { renderMarkdown } from "./app.js?v=20261206a";
+import * as store from "./store.js?v=20261206a";
 
 const aas = await (await fetch("data/amino_acids.json")).json();
 const out = document.getElementById("out");
@@ -115,11 +117,9 @@ check(translate("AUG").stop === null, "a sequence without a stop codon must repo
 const readsFromFirstAug = q => translate(q.big, q.big.indexOf(START_CODON));
 
 const rightAnswer = {
-  start: q => q.correctLabel === START_CODON,
+  // the DNA spelling ATG is always offered next to AUG, so the U-vs-T trap is exercised
+  start: q => q.correctLabel === START_CODON && q.options.some(o => o.id === "ATG"),
   stop: q => STOP_CODONS.includes(q.correctLabel),
-  // wobble: the two codons differ only in the third base and still code for the same amino acid
-  wobble: q => q.isCorrect("silent") && q.keys.length === 2 && q.keys[0] !== q.keys[1] &&
-    q.keys[0].slice(0, 2) === q.keys[1].slice(0, 2) && GENETIC_CODE[q.keys[0]] === GENETIC_CODE[q.keys[1]],
   // mutation: the class must follow from the two codons the question is about
   mutation: q => {
     if (q.keys.length !== 2) return q.isCorrect("frameshift");     // frameshift has no codon pair
@@ -168,14 +168,24 @@ const rightAnswer = {
     });
     return inOrder && right[0].label.endsWith(t("aa_stop"));
   },
-  // frameshift: the mutant is the original minus one base, and the answer is the real next codon
+  // frameshift: exactly one base deleted or inserted, and the answer is the real next codon
   shift: q => {
     const [seq, mutated] = String(q.big).split("→").map(s => s.trim());
-    const at = [...seq].findIndex((b, i) => mutated[i] !== b);
-    const oneDeleted = at >= 0 && mutated === seq.slice(0, at) + seq.slice(at + 1);
+    const oneDeleted = seq.length === mutated.length + 1 &&
+      [...seq].some((_, k) => mutated === seq.slice(0, k) + seq.slice(k + 1));
+    const oneInserted = mutated.length === seq.length + 1 &&
+      [...mutated].some((_, k) => seq === mutated.slice(0, k) + mutated.slice(k + 1));
     const expected = mutated.slice(0, 3) === START_CODON ? mutated.slice(3, 6) : mutated.slice(0, 3);
     const right = q.options.filter(o => q.isCorrect(o.id));
-    return oneDeleted && expected.length === 3 && right.length === 1 && right[0].id === expected;
+    return (oneDeleted || oneInserted) && expected.length === 3 && right.length === 1 && right[0].id === expected;
+  },
+  // in-frame deletion: exactly three bases (one codon) disappear and the frame is untouched
+  shift3: q => {
+    const [seq, mutated] = String(q.big).split("→").map(s => s.trim());
+    const cut = seq.length === mutated.length + 3
+      ? [...seq].findIndex((_, k) => k % 3 === 0 && mutated === seq.slice(0, k) + seq.slice(k + 3))
+      : -1;
+    return cut >= 0 && q.isCorrect("preserved");
   },
   // every option is one base away from the same codon; exactly one of them creates a stop
   premature: q => {
@@ -193,6 +203,9 @@ const rightAnswer = {
     const same = ids.filter(c => GENETIC_CODE[c] === GENETIC_CODE[from]);
     return same.length === 1 && q.isCorrect(same[0]) && ids.every(singleBase);
   },
+  // properties of the code: no sequence, one of the known concepts, one defensible answer
+  property: q => PROPERTY_IDS.includes(q.property) && q.options.length === 4 &&
+    q.options.filter(o => q.isCorrect(o.id)).length === 1 && Boolean(q.correctLabel),
 };
 
 // the formats a lesson asks for: `mix` (a weighted composition) or a plain `kinds` list
@@ -213,6 +226,7 @@ for (const lesson of geneticLessons) {
     check(w / total <= 0.5, `${lesson.id} gives ${kind} more than half of the round`);
 }
 
+const seenProperties = new Set();
 for (const lang of LANGS) {
   setLang(lang);
   for (let run = 0; run < 12; run++) {
@@ -224,15 +238,27 @@ for (const lang of LANGS) {
       if (rightAnswer[q.kind]) check(rightAnswer[q.kind](q), "the answer does not match the genetic code", q);
       // the explanations are the teaching material: they must be a real sentence, not just the answer
       check(q.explain.length >= 60, "the explanation is too short to teach the concept", q);
-      // codon options are RNA — except in the DNA/RNA trap, whose whole point is the DNA spelling
-      if (["start", "stop", "shift", "premature", "silentChange"].includes(q.kind))
+      // nothing may depend on remembering what a sense codon means: the prompt has to spell it out
+      // (a frameshift has no codon pair, so it needs no key)
+      if (["mini", "premature", "silentChange"].includes(q.kind) || (q.kind === "mutation" && q.keys.length === 2))
+        check(Boolean(q.codonKey) && q.prompt.includes(q.codonKey),
+          "a question that uses codon meanings must state them in the prompt", q);
+      // codon options are RNA — except the start question and the DNA/RNA trap, which offer the DNA spelling
+      if (q.kind === "start")
+        check(q.options.every(o => /^[UCAGT]{3}$/.test(o.id)) && q.options.some(o => o.id === "ATG"),
+          "the start question must offer AUG and the DNA spelling ATG", q);
+      if (["stop", "shift", "premature", "silentChange"].includes(q.kind))
         check(q.options.every(o => /^[UCAG]{3}$/.test(o.id)), "a DNA codon slipped into an RNA quiz", q);
       if (q.kind === "dnatrap")
         check(q.options.every(o => /^[UCAGT]{3}$/.test(o.id)), "the DNA/RNA question must offer codons only", q);
       if (["scan", "stopScan"].includes(q.kind))
         check(q.options.every(o => /^[UCAG]{6,8}$/.test(o.id)), "a scan window must be plain RNA", q);
-      if (q.big && ["frame", "orf", "mutation", "shift", "mini"].includes(q.kind))
+      if (q.big && ["frame", "orf", "mutation", "shift", "shift3", "mini"].includes(q.kind))
         check(/^[UCAG→\s]+$/.test(q.big), "a sequence question must show RNA only", q);
+      if (q.kind === "property") {
+        seenProperties.add(q.property);
+        check(q.big == null && q.options.length === 4, "a property question is conceptual: four answers, no sequence", q);
+      }
     };
     for (const unit of GENETIC_UNITS) for (const lesson of unit.lessons)
       generator.buildRound(lesson, 10).forEach(ask);
@@ -240,6 +266,8 @@ for (const lang of LANGS) {
     generator.buildRound({ id: "review", plan: "codonreview", pool }, 10).forEach(ask);
   }
 }
+check(seenProperties.size === PROPERTY_IDS.length,
+  `every property of the code must be asked, missing: ${PROPERTY_IDS.filter(id => !seenProperties.has(id)).join(", ")}`);
 setLang("en");
 
 // --- a small concept must be applied, not repeated -------------------------------------------
@@ -371,10 +399,253 @@ for (const lesson of geneticLessons) {
     let threw = false;
     try { store.load(); } catch (e) { threw = true; }
     check(!threw, "damaged saved data must not break the app");
+
+    // --- the opt-in tailored practice queue ---------------------------------------------------
+    store.reset();
+    check(store.get().aiAdaptiveQueue === false && store.aiQuestions().length === 0,
+      "tailored practice must be opt-in and start with an empty queue");
+    const sample = n => ({
+      prompt: `Question ${n}?`, big: null, options: ["a", "b", "c", "d"], correctIndex: 1,
+      explain: "Because option b is the only correct one.", topicTag: "wobble",
+    });
+    check(store.enqueueAiQuestions([sample(1), sample(2)]) === 2 && store.aiQuestions().length === 2,
+      "two valid tailored questions are queued");
+    check(store.enqueueAiQuestions([null, {}, { prompt: "" }, { ...sample(3), options: ["a"] },
+      { ...sample(4), correctIndex: 9 }]) === 0 && store.aiQuestions().length === 2,
+      "malformed tailored questions are rejected");
+    const ids = store.aiQuestions().map(q => q.id);
+    check(new Set(ids).size === 2 && ids.every(id => typeof id === "string" && id.length > 0),
+      "every queued question gets a unique id");
+    check(store.aiQuestions().every(q => q.createdAt > 0 && q.correctIndex === 1 && q.topicTag === "wobble"),
+      "queued questions keep their answer, topic and a timestamp");
+    check(store.removeAiQuestion(ids[0]) && store.aiQuestions().length === 1, "a single question can be skipped");
+    check(store.removeAiQuestion("missing") === false, "removing an unknown id changes nothing");
+    for (let i = 0; i < 40; i++) store.enqueueAiQuestions([sample(i)]);
+    check(store.aiQuestions().length === store.AI_QUEUE_MAX, "the queue is capped at 30 questions");
+    check(store.aiQuestions().at(-1).prompt === "Question 39?" && !store.aiQuestions().some(q => q.prompt === "Question 0?"),
+      "the newest questions are kept and the oldest are dropped");
+    store.clearAiQueue();
+    check(store.aiQuestions().length === 0, "the whole queue can be cleared");
+    store.set("aiKey", "key"); store.set("aiAdaptiveQueue", true);
+    store.enqueueAiQuestions([sample(1)]);
+    store.reset();
+    check(store.get().aiKey === "key" && store.get().aiAdaptiveQueue === true && store.aiQuestions().length === 0,
+      "reset clears the queue but keeps the AI settings and the opt-in choice");
   } finally {
     Date.now = realNow;
     original === null ? localStorage.removeItem(KEY) : localStorage.setItem(KEY, original);
   }
+}
+
+// --- the AI reply parser (js/ai.js): a model that wraps its JSON still yields usable questions ----
+{
+  const one = {
+    topicTag: "reading frame", prompt: "Where does translation start?",
+    big: "GCAUGCCUUAG", options: ["AUG", "ATG", "UAA", "GCA"], correctIndex: 0,
+    explain: "The first AUG sets the reading frame.",
+  };
+  const fenced = "```json\n" + JSON.stringify({ questions: [one] }) + "\n```";
+  const parsed = parseTailoredQuestions(fenced);
+  check(parsed.length === 1 && parsed[0].correctIndex === 0 && parsed[0].big === "GCAUGCCUUAG",
+    "JSON inside a markdown fence is still parsed");
+  check(parseTailoredQuestions(JSON.stringify({ questions: [one, one, one] })).length === 2,
+    "at most two tailored questions are accepted");
+  check(parseTailoredQuestions(JSON.stringify([one])).length === 1, "a bare array of questions is accepted too");
+  const bad = [
+    "no json at all",
+    JSON.stringify({ questions: [{ ...one, options: ["only one"] }] }),
+    JSON.stringify({ questions: [{ ...one, correctIndex: 7 }] }),
+    JSON.stringify({ questions: [{ ...one, explain: "" }] }),
+    JSON.stringify({ questions: [{ ...one, options: ["same", "same", "a", "b"] }] }),
+  ];
+  for (const text of bad) {
+    let failed = false;
+    try { parseTailoredQuestions(text); } catch (e) { failed = true; }
+    check(failed, `an unusable AI reply must be rejected: ${text.slice(0, 40)}`);
+  }
+}
+
+// --- mixed practice: the SM-2 scheduler (js/store.js) ------------------------------------------
+{
+  const KEY = "biocore.aminoacids.v2", DAY = 86400000, realNow = Date.now;
+  const original = localStorage.getItem(KEY), item = "aa:one>name:K";
+  try {
+    store.reset();
+    const entry = () => store.get().srs[item];
+    check(store.srsEntry(item).reps === 0 && store.srsEntry(item).ease === 2.5,
+      "an unseen item starts at reps 0 and ease 2.5");
+    check(store.isSrsDue(item), "an unseen item counts as due");
+
+    // Easy is the exponential one: 4d -> 10d -> interval * ease * 1.3, with the ease itself growing
+    const easy = [];
+    for (let i = 0; i < 5; i++) { store.rateSrs(item, "easy"); easy.push(entry().intervalDays); }
+    check(easy[0] === 4 && easy[1] === 10, `the first two Easy intervals must be 4d and 10d, got ${easy.join(" -> ")}`);
+    check(easy[2] > easy[1] * 2 && easy[3] > easy[2] * 2 && easy[4] > easy[3] * 2,
+      `repeated Easy must grow the interval exponentially, got ${easy.join(" -> ")}`);
+    check(entry().ease > 2.5 && entry().ease <= 3.5, `Easy raises the ease factor, capped at 3.5 (got ${entry().ease})`);
+    check(!store.isSrsDue(item) && entry().dueAt > realNow() + 500 * DAY, "a well-known item is not due for a long time");
+
+    // Again is a lapse: back to the start of the ladder, due at once so it is re-queued in the session
+    store.rateSrs(item, "again");
+    check(entry().reps === 0 && entry().intervalDays === 0 && entry().dueAt <= realNow(),
+      "Again resets reps and interval and makes the item due at once");
+    check(store.isSrsDue(item), "a lapsed item is due again");
+
+    store.reset();
+    store.rateSrs(item, "hard");
+    check(entry().intervalDays === 0.5 && entry().reps === 1, "the first Hard is 12 hours");
+    store.reset();
+    store.rateSrs(item, "good");
+    check(entry().intervalDays === 1 && entry().reps === 1, "the first Good is 1 day");
+    store.rateSrs(item, "good");
+    check(entry().intervalDays === 4 && entry().reps === 2, "the second Good is 4 days");
+    const before = entry().intervalDays;
+    store.rateSrs(item, "good");
+    check(entry().intervalDays >= before * 2, "a later Good multiplies the interval by the ease");
+
+    // the preview must show what each button would do, and change nothing
+    store.reset();
+    const preview = store.previewSrs(item);
+    check(preview.again === "< 10m" && preview.hard === "12h" && preview.good === "1d" && preview.easy === "4d",
+      `unexpected interval previews: ${JSON.stringify(preview)}`);
+    check(Object.keys(store.get().srs).length === 0, "previewSrs must not schedule anything");
+
+    // hidden questions and the chosen topics are settings: reset keeps them, progress it clears
+    check(!store.isQuestionMuted("aa:x"), "nothing is hidden at the start");
+    check(store.muteQuestion("aa:x") && store.isQuestionMuted("aa:x"), "a question can be hidden");
+    check(!store.muteQuestion("aa:x") && store.get().mutedQuestions.length === 1, "hiding twice keeps one entry");
+    store.set("srsTopics", ["amino:u1-aliph"]);
+    store.rateSrs(item, "good");
+    store.reset();
+    check(store.isQuestionMuted("aa:x") && store.get().srsTopics.join() === "amino:u1-aliph",
+      "reset keeps the hidden questions and the chosen topics");
+    check(Object.keys(store.get().srs).length === 0, "reset clears the scheduler");
+    store.clearMutedQuestions();
+    check(!store.isQuestionMuted("aa:x") && store.get().mutedQuestions.length === 0,
+      "hidden questions can be restored");
+  } finally {
+    Date.now = realNow;
+    original === null ? localStorage.removeItem(KEY) : localStorage.setItem(KEY, original);
+  }
+}
+
+// --- mixed practice: deterministic keys, muting and the round builder (js/questions.js) --------
+{
+  setLang("en");
+  const progress = { strength: () => 0, due: () => false };
+  const lesson = { id: "x", plan: "codes", aas: "GAVLIP" };
+
+  // the keys are built from the question itself, so a reload finds the same item again
+  const kq = createGenerator({ aas, progress }).buildRound({ id: "x", plan: "codes", aas: "K" }, 1)[0];
+  check(kq.srsKey === `aa:${kq.kind}:K`, `unexpected amino acid srsKey: ${kq.srsKey}`);
+  check(kq.muteKey === `aa:${kq.kind}:K:${kq.big ?? kq.correctLabel}`, `unexpected amino acid muteKey: ${kq.muteKey}`);
+  const gq = createGenerator({ aas, progress }).buildRound(GENETIC_UNITS[0].lessons[0], 1)[0];
+  const tail = `${gq.kind}:${gq.big ?? gq.correctLabel}`;
+  check(gq.muteKey === `gc:${tail}` && gq.srsKey === `gc:g1-start:${tail}`,
+    `unexpected genetic keys: ${gq.muteKey} / ${gq.srsKey}`);
+  check(createGenerator({ aas, progress }).buildRound(lesson, 10).every(q => q.muteKey && q.srsKey),
+    "every question of a round carries both keys");
+
+  // a hidden question is replaced by another one, never simply shown again
+  const sample = createGenerator({ aas, progress }).buildRound(lesson, 10)[0];
+  const withMute = createGenerator({ aas, progress, muted: key => key === sample.muteKey });
+  const rounds = Array.from({ length: 30 }, () => withMute.buildRound(lesson, 10)).flat();
+  check(rounds.length > 0 && rounds.every(q => q.muteKey !== sample.muteKey),
+    "a hidden question is never generated again");
+  check(rounds.every(q => Boolean(q.prompt && q.explain)), "the replacement questions are complete");
+
+  // everything hidden: the generator returns an empty round instead of looping forever
+  const allMuted = createGenerator({ aas, progress, muted: () => true });
+  check(allMuted.buildRound(lesson, 10).length === 0, "a fully hidden lesson yields no questions and does not hang");
+  check(allMuted.buildRound(GENETIC_UNITS[0].lessons[0], 5).length === 0, "the same holds for the genetic module");
+}
+
+// --- the practice catalogue and the mixed Anki round --------------------------------------------
+{
+  const progress = { strength: () => 0, due: () => false };
+  const aiQueue = [{
+    id: "ai-test-1", prompt: "Which codon starts translation?", big: null, options: ["AUG", "UAA"],
+    correctIndex: 0, explain: "AUG is the start codon.", topicTag: "start", createdAt: 1,
+  }];
+  const topics = getPracticeTopics(aiQueue.length);
+  check(topics.some(topic => topic.group === "amino") && topics.some(topic => topic.group === "genetic"),
+    "the practice menu lists both modules");
+  check(topics.filter(topic => topic.group === "ai").length === 1 &&
+    topics.find(topic => topic.group === "ai").count === 1, "the personal AI queue is offered with its item count");
+  check(getPracticeTopics(0).every(topic => topic.group !== "ai"), "an empty AI queue is not offered");
+
+  const aminoOnly = buildAnkiRound({
+    aas, progress, enabledTopicIds: ["amino:u1-aliph"], aiQueue, srsState: {}, n: 8,
+  });
+  check(aminoOnly.length >= 4 && aminoOnly.every(q => q.srsKey.startsWith("aa:")),
+    `a mixed round must stay inside the enabled amino acid topic (got ${aminoOnly.map(q => q.srsKey).join(", ")})`);
+  check(aminoOnly.every(q => q.muteKey && q.topicLabel), "a mixed-round question carries its keys and its topic label");
+  check(new Set(aminoOnly.map(q => q.srsKey)).size === aminoOnly.length, "a mixed round never repeats an item");
+  check(!aminoOnly.some(q => q.srsKey.startsWith("ai:")), "the AI queue is left out when its topic is not enabled");
+
+  const geneticOnly = buildAnkiRound({
+    aas, progress, enabledTopicIds: ["genetic:g1-start"], srsState: {}, n: 6,
+  });
+  check(geneticOnly.length >= 3 && geneticOnly.every(q => q.srsKey.startsWith("gc:g1-start:")),
+    "a mixed round must stay inside the enabled genetic topic");
+
+  const aiOnly = buildAnkiRound({ aas, progress, enabledTopicIds: ["ai-queue"], aiQueue, srsState: {}, n: 10 });
+  check(aiOnly.length === 1 && aiOnly[0].srsKey === "ai:ai-test-1" && aiOnly[0].muteKey === "ai:ai-test-1",
+    "the personal AI queue is a topic and keeps stable keys");
+  check(aiOnly[0].correctLabel === "AUG" && aiOnly[0].aiQueueId === "ai-test-1",
+    "a queued question keeps its answer and its queue id");
+
+  const mutedAi = buildAnkiRound({
+    aas, progress, enabledTopicIds: ["ai-queue"], aiQueue, srsState: {}, muted: key => key === "ai:ai-test-1", n: 10,
+  });
+  check(mutedAi.length === 0, "a hidden question is left out of a mixed round too");
+  const allMutedAnki = buildAnkiRound({
+    aas, progress, enabledTopicIds: ["amino:u1-aliph", "genetic:g1-start"], aiQueue,
+    srsState: {}, muted: () => true, n: 2,
+  });
+  check(allMutedAnki.length === 0, "a fully hidden mixed round is empty and does not hang");
+
+  // a due item is scheduled before unseen ones (the item is searched for, because a round is random)
+  const startKey = "gc:g1-start:start:AUG";
+  const dueState = new Proxy({}, {
+    get: (_, key) => (String(key) === startKey ? { reps: 1, intervalDays: 1, ease: 2.5, dueAt: 0 } : undefined),
+  });
+  let found = false, first = false;
+  for (let run = 0; run < 40 && !found; run++) {
+    const round = buildAnkiRound({ aas, progress, enabledTopicIds: ["genetic:g1-start"], srsState: dueState, n: 8 });
+    const at = round.findIndex(q => q.srsKey === startKey);
+    if (at >= 0) { found = true; first = at === 0; }
+  }
+  check(found && first, "an item that is due comes before the unseen ones");
+
+  // items that are not due yet are only used when nothing better is left
+  const future = new Proxy({}, { get: () => ({ reps: 2, intervalDays: 9, ease: 2.5, dueAt: 4102444800000 }) });
+  const later = buildAnkiRound({ aas, progress, enabledTopicIds: ["amino:u1-aliph"], srsState: future, n: 3 });
+  check(later.length === 3, "a round is still filled when every candidate is scheduled for the future");
+}
+
+// --- the AI tutor's Markdown (js/app.js) ------------------------------------------------------
+{
+  const md = renderMarkdown;
+  check(md("**AUG** starts translation").includes("<strong>AUG</strong>"), "bold text becomes <strong>");
+  check(md("the codon `AUG` is the start").includes("<code>AUG</code>"),
+    "inline code (codons, sequences, formulas) becomes <code>");
+  const list = md("Things to know:\n- wobble base pairing\n- degeneracy of the code");
+  check(list.includes("<ul>") && list.includes("<li>wobble base pairing</li>") && list.includes("<li>degeneracy of the code</li>"),
+    "consecutive bullet lines become a <ul>");
+  const numbered = md("1. find the AUG\n2. read the triplets");
+  check(numbered.includes("<ol>") && numbered.includes("<li>find the AUG</li>"), "numbered lines become an <ol>");
+  check(md("one\n\ntwo") === "<p>one</p><p>two</p>", `a blank line starts a new paragraph, got ${md("one\n\ntwo")}`);
+  check(md("line one\nline two") === "<p>line one<br>line two</p>", "a single newline becomes a <br>");
+  check(md("### Reading frame").includes("<h4>Reading frame</h4>"), "a heading becomes a heading block");
+  check(md("```\nAUG GCU\n```").includes("<pre><code>AUG GCU</code></pre>"), "a fenced block becomes <pre><code>");
+  check(md("_faster_").includes("<em>faster</em>"), "an underscore pair is italic");
+  check(!md("set e_INFRA_api now").includes("<em>"), "an underscore inside a word is not italic");
+  // model output is untrusted: it can never inject HTML
+  check(!md("<script>alert(1)</script>").includes("<script"), "a <script> tag is never rendered as HTML");
+  check(md("<script>alert(1)</script>").includes("&lt;script&gt;"), "HTML in the answer is escaped, not dropped");
+  check(md("**`<b>`**").includes("&lt;b&gt;"), "HTML inside inline code is escaped too");
+  check(md("**a** <img src=x onerror=alert(1)>").includes("&lt;img"), "an image tag with onerror is escaped");
 }
 
 const summary = `${failures.length ? "FAIL" : "PASS"}: ${checks} checks, ${kinds.size} question kinds (${[...kinds].sort().join(", ")})`;

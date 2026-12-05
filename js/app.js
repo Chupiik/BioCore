@@ -1,12 +1,15 @@
-import * as store from "./store.js";
-import { fetchModels, sendChat } from "./ai.js";
-import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js";
+// ?v= on every local module import is a cache-busting tag shared by index.html and all js/*.js files:
+// the browser must never mix a new entry file with a stale cached module. Bump it everywhere at once.
+import * as store from "./store.js?v=20261206a";
+import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206a";
+import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206a";
 import {
   AMINO_UNITS, GENETIC_UNITS, BASES, CHEM, CODONS, GENETIC_CODE, START_CODON,
-  codonsOf, createGenerator, prettyFormula, translate,
-} from "./questions.js";
-import { drawStructure } from "./structure.js";
-import { createSprint } from "./sprint.js";
+  aiQueueQuestion, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics,
+  prettyFormula, topicSrsPrefix, translate,
+} from "./questions.js?v=20261206a";
+import { drawStructure } from "./structure.js?v=20261206a";
+import { createSprint } from "./sprint.js?v=20261206a";
 
 const app = document.getElementById("app");
 const XP_CORRECT = 10;
@@ -48,6 +51,8 @@ const ICONS = {
   wheel: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="4.5" r="2.2" fill="currentColor"/><circle cx="19.5" cy="12" r="2.2" fill="currentColor"/><circle cx="12" cy="19.5" r="2.2" fill="currentColor"/><circle cx="4.5" cy="12" r="2.2" fill="currentColor"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/>',
   dna: '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 3c0 6 8 6 8 12s-8 6-8 6M16 3c0 6-8 6-8 12s8 6 8 6"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.3 7.5h5.4M9.3 12h5.4M9.3 16.5h5.4"/>',
   ai: '<rect x="4" y="7" width="16" height="13" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 3v4M8 12v2m8-2v2M9 17h6M2 11v4m20-4v4"/>',
+  eyeOff: '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M3.5 3.5l17 17"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M10.6 6.2A10 10 0 0 1 12 6c5.2 0 9 6 9 6a17 17 0 0 1-3 3.5M6.3 7.9A17 17 0 0 0 3 12s3.8 6 9 6a9.4 9.4 0 0 0 4-.9"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+  shuffle: '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 7h4l10 10h4M3 17h4L17 7h4M18 3l3 4-3 4M18 13l3 4-3 4"/>',
 };
 function icon(name, size = 18) {
   const span = document.createElement("span");
@@ -56,12 +61,122 @@ function icon(name, size = 18) {
   return span;
 }
 
+// --- Markdown for the AI tutor -----------------------------------------------------------------------
+// The tutor answers in Markdown (**bold**, `AUG`, "- " lists ...). The text is escaped *first*, so a
+// model can never inject HTML or a script: the only tags below are the ones this code builds itself.
+const escapeHtml = text => String(text ?? "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+// an underscore inside a word ("e_INFRA") must not turn into italics, a real "_word_" must
+const wordUnderscore = (whole, offset, match) =>
+  /[\w]/.test(whole[offset - 1] ?? " ") || /[\w]/.test(whole[offset + match.length] ?? " ");
+
+function applyEmphasis(text, pattern, tag, guarded = false) {
+  return text.replace(new RegExp(pattern, "g"), (match, inner, offset, whole) =>
+    (guarded && wordUnderscore(whole, offset, match) ? match : `<${tag}>${inner}</${tag}>`));
+}
+
+// inline code first (it must survive bold/italic untouched), then bold, then italic
+function inlineMarkdown(value) {
+  const codes = [];
+  let text = value.replace(/`([^`]+)`/g, (_, code) => {
+    codes.push(`<code>${code}</code>`);
+    return `\u0000C${codes.length - 1}\u0000`;
+  });
+  text = applyEmphasis(text, "\\*\\*([^*]+)\\*\\*", "strong");
+  text = applyEmphasis(text, "__([^_]+)__", "strong");
+  text = applyEmphasis(text, "\\*([^*]+)\\*", "em");
+  text = applyEmphasis(text, "_([^_]+)_", "em", true);
+  return text.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)]);
+}
+
+/**
+ * Markdown -> safe HTML: fenced code, inline code, bold/italic, headings, bullet and numbered lists,
+ * paragraphs and line breaks. Exported so js/tests.js can check it without the app around it.
+ */
+export function renderMarkdown(md) {
+  const blocks = [];
+  // 1. escape everything, 2. lift fenced code out of the document so it is never parsed as Markdown
+  let text = escapeHtml(md).replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_, code) => {
+    blocks.push(`<pre><code>${code.replace(/\n$/, "")}</code></pre>`);
+    return `\u0000B${blocks.length - 1}\u0000`;
+  });
+
+  const out = [], paragraph = [];
+  let list = null;
+  const flushParagraph = () => {
+    if (paragraph.length) out.push(`<p>${paragraph.join("<br>")}</p>`);
+    paragraph.length = 0;
+  };
+  const closeList = () => {
+    if (list) out.push(`</${list}>`);
+    list = null;
+  };
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) { flushParagraph(); closeList(); continue; }
+    if (/^\u0000B\d+\u0000$/.test(line)) { flushParagraph(); closeList(); out.push(line); continue; }
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    if (heading) { flushParagraph(); closeList(); out.push(`<h4>${inlineMarkdown(heading[1])}</h4>`); continue; }
+    const bullet = line.match(/^[-*•+]\s+(.*)$/);
+    if (bullet) {
+      flushParagraph();
+      if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
+      out.push(`<li>${inlineMarkdown(bullet[1])}</li>`);
+      continue;
+    }
+    const numbered = line.match(/^\d+[.)]\s+(.*)$/);
+    if (numbered) {
+      flushParagraph();
+      if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
+      out.push(`<li>${inlineMarkdown(numbered[1])}</li>`);
+      continue;
+    }
+    closeList();
+    paragraph.push(inlineMarkdown(line));
+  }
+  flushParagraph();
+  closeList();
+  return out.join("").replace(/\u0000B(\d+)\u0000/g, (_, i) => blocks[Number(i)]);
+}
+
 // --- helpers ---------------------------------------------------------------------------------------
-const makeGen = () => createGenerator({
-  aas,
-  progress: { strength: l => store.strength(l), due: l => store.isDue(l) },
-});
+const progressOf = () => ({ strength: l => store.strength(l), due: l => store.isDue(l) });
+const isMuted = key => store.isQuestionMuted(key);
+const makeGen = () => createGenerator({ aas, progress: progressOf(), muted: isMuted });
 const tileOrder = () => [...aas].sort((a, b) => CHEM.indexOf(a.imgt_chemical) - CHEM.indexOf(b.imgt_chemical) || a.one.localeCompare(b.one));
+
+// --- mixed practice (Anki SRS): topics, due counter, cards ---------------------------------------
+const practiceTopics = () => getPracticeTopics(store.aiQuestions().length);
+
+/** Topic ids the learner enabled; stored null means "every topic that exists right now". */
+function enabledTopics() {
+  const all = practiceTopics().map(topic => topic.id);
+  const saved = store.get().srsTopics;
+  if (!Array.isArray(saved)) return all;
+  return all.filter(id => saved.includes(id));
+}
+
+/** How many scheduled items of the enabled topics are due (unseen items are not counted). */
+function ankiDueCount(enabledIds) {
+  const srs = store.get().srs ?? {};
+  const prefixes = new Set(enabledIds.map(topicSrsPrefix));
+  const now = Date.now();
+  return Object.entries(srs)
+    .filter(([key, entry]) => (entry?.dueAt ?? 0) <= now && [...prefixes].some(prefix => key.startsWith(prefix)))
+    .length;
+}
+
+/** The current interval of an item in the learner's own units, for the badge in a mixed round. */
+function intervalText(days) {
+  const d = Number(days) || 0;
+  if (d <= 0) return t("intervalSoon");
+  if (d < 1) return t("intervalHours", { n: Math.max(1, Math.round(d * 24)) });
+  if (d < 365) return t("intervalDays", { n: Math.round(d) });
+  return t("intervalYears", { n: Math.round(d / 36.5) / 10 });
+}
 
 // --- modules -----------------------------------------------------------------------------------------
 const activeModule = () => store.getModule();
@@ -166,7 +281,7 @@ function openAiSettings() {
   const keyInput = h("input", {
     id: "ai-key", class: "ai-control", type: "password", value: config.aiKey,
     autocomplete: "off", autocapitalize: "off", spellcheck: "false",
-    oninput: () => { store.set("aiKey", keyInput.value.trim()); syncAiButtons(); },
+    oninput: () => { store.set("aiKey", keyInput.value.trim()); syncAiButtons(); syncAdaptive(); },
   });
   const visibilityButton = h("button", {
     class: "btn ai-small", type: "button", onclick: () => {
@@ -180,6 +295,7 @@ function openAiSettings() {
       keyInput.value = "";
       store.set("aiKey", "");
       syncAiButtons();
+      syncAdaptive();
       keyInput.focus();
     },
   }, t("aiClearKey"));
@@ -203,6 +319,7 @@ function openAiSettings() {
     store.set("aiKey", key);
     store.set("aiBaseUrl", baseUrl);
     syncAiButtons();
+    syncAdaptive();
     if (!key) { setStatus(t("aiKeyRequired"), true); keyInput.focus(); return; }
     if (!baseUrl) { setStatus(t("aiBaseRequired"), true); endpointInput.focus(); return; }
     loadModelsButton.disabled = true;
@@ -250,6 +367,20 @@ function openAiSettings() {
     oninput: () => store.set("aiBaseUrl", endpointInput.value),
   });
 
+  // Opt-in: the feature only runs with a key (and a model), so it is disabled until a key is entered.
+  const adaptiveToggle = h("input", {
+    id: "ai-adaptive", class: "ai-checkbox", type: "checkbox",
+    onchange: () => store.set("aiAdaptiveQueue", adaptiveToggle.checked),
+  });
+  adaptiveToggle.checked = Boolean(config.aiAdaptiveQueue);
+  const adaptiveNote = h("p", { class: "ai-note muted" });
+  function syncAdaptive() {
+    const hasKey = Boolean(store.get().aiKey);
+    adaptiveToggle.disabled = !hasKey;
+    adaptiveNote.textContent = hasKey ? t("aiAdaptiveQueueHint") : t("aiAdaptiveQueueNeedsKey");
+  }
+  syncAdaptive();
+
   overlay = h("div", { class: "overlay", onclick: e => { if (e.target === overlay) close(); } },
     h("div", { class: "sheet ai-sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "ai-settings-title" },
       h("button", { class: "icon-btn close", type: "button", "aria-label": t("close"), onclick: close }, icon("x", 20)),
@@ -262,6 +393,9 @@ function openAiSettings() {
         field("ai-model-manual", t("aiManualModel"), manualModel),
         field("ai-style", t("aiStyle"), styleSelect, styleDescription),
         field("ai-custom", t("aiCustomPrompt"), customPrompt),
+        h("div", { class: "ai-field" },
+          h("label", { class: "ai-toggle", for: "ai-adaptive" }, adaptiveToggle, h("span", {}, t("aiAdaptiveQueue"))),
+          adaptiveNote),
         field("ai-endpoint", t("aiBaseUrl"), endpointInput))));
   document.addEventListener("keydown", onEsc);
   document.body.append(overlay);
@@ -365,12 +499,152 @@ function toolsBlock() {
       : card("bolt", "tool_sprint", "tool_sprint_d", openSprint)));
 }
 
+// --- tailored practice queue (opt-in) ----------------------------------------------------------
+// The AI saves plain data; questions.js turns it into the shape the renderer already knows, with the
+// stable keys a mixed round and "do not ask again" need.
+function startAiQueue(items) {
+  const questions = items.map(aiQueueQuestion).filter(q => !store.isQuestionMuted(q.muteKey));
+  if (!questions.length) return;
+  startSession({ id: "ai-queue", title: "aiQueueTitle", plan: "aiqueue", questions });
+}
+
+function aiQueueBlock() {
+  const queue = store.aiQuestions();
+  if (!queue.length) return null;
+  const row = item => h("div", { class: "queue-item" },
+    h("div", { class: "queue-text" },
+      h("b", { class: "queue-tag" }, item.topicTag),
+      h("p", {}, item.prompt),
+      item.big ? h("span", { class: "queue-big" }, item.big) : null),
+    h("div", { class: "queue-actions" },
+      h("button", { class: "btn ai-small", type: "button", onclick: () => startAiQueue([item]) }, t("aiQueuePractise")),
+      h("button", {
+        class: "link queue-skip", type: "button", title: t("aiQueueSkipHint"),
+        onclick: () => { store.removeAiQuestion(item.id); render(); },
+      }, t("aiQueueSkip"))));
+  return h("section", { class: "block ai-queue" },
+    h("div", { class: "queue-head" },
+      h("div", {}, h("h2", {}, t("aiQueueTitle")), h("p", { class: "muted" }, t("aiQueueHint", { n: queue.length }))),
+      h("button", {
+        class: "btn ai-small", type: "button",
+        onclick: () => { if (confirm(t("aiQueueClearConfirm"))) { store.clearAiQueue(); render(); } },
+      }, t("aiQueueClear"))),
+    // newest first, so the question from the latest chat is the one on top
+    h("div", { class: "queue-list" }, queue.slice().reverse().map(row)),
+    h("button", { class: "btn primary", type: "button", onclick: () => startAiQueue(queue) }, t("aiQueuePractiseAll")));
+}
+
+// --- mixed practice (Anki SRS): home card and Practice Menu -------------------------------------
+function startAnki() {
+  if (!enabledTopics().length) return;
+  startSession({ id: "anki", title: "ankiTitle", plan: "anki" });
+}
+
+function ankiBlock() {
+  const topics = practiceTopics();
+  const enabled = enabledTopics();
+  const due = ankiDueCount(enabled);
+  return h("section", { class: "card anki" },
+    h("span", { class: "anki-icon" }, icon("shuffle", 22)),
+    h("div", { class: "anki-text" },
+      h("h2", {}, t("ankiTitle")),
+      h("p", { class: "muted" }, t("ankiHint", { due, n: enabled.length }))),
+    h("div", { class: "anki-actions" },
+      h("button", {
+        class: "btn primary", type: "button", disabled: !topics.length || !enabled.length, onclick: startAnki,
+      }, t("startPractice")),
+      h("button", { class: "btn", type: "button", onclick: openPracticeMenu }, t("ankiTopics"))));
+}
+
+// Turns the stored list of enabled topics into a checkbox list; every click is saved immediately.
+function openPracticeMenu() {
+  const topics = practiceTopics();
+  const enabled = new Set(enabledTopics());
+  const previousFocus = document.activeElement;
+  let overlay;
+  const close = (rerender = true) => {
+    overlay.remove();
+    document.removeEventListener("keydown", onEsc);
+    if (previousFocus?.isConnected) previousFocus.focus();
+    if (rerender) render();
+  };
+  const onEsc = e => { if (e.key === "Escape") { e.preventDefault(); close(); } };
+
+  const persist = () => store.set("srsTopics", topics.filter(topic => enabled.has(topic.id)).map(topic => topic.id));
+  const startButton = h("button", {
+    class: "btn primary big", type: "button", disabled: enabled.size === 0,
+    onclick: () => { close(false); startAnki(); },
+  }, t("startPractice"));
+
+  const rows = [];
+  const topicRow = topic => {
+    const id = `topic-${topic.id.replace(/[^a-z0-9-]/gi, "-")}`;
+    const box = h("input", {
+      class: "ai-checkbox", type: "checkbox", id,
+      onchange: () => {
+        box.checked ? enabled.add(topic.id) : enabled.delete(topic.id);
+        persist();
+        startButton.disabled = enabled.size === 0;
+      },
+    });
+    box.checked = enabled.has(topic.id);
+    rows.push({ box, topic });
+    return h("label", { class: "practice-topic", for: id }, box,
+      h("span", { class: "practice-name" }, t(topic.label)),
+      topic.count ? h("span", { class: "practice-count muted" }, String(topic.count)) : null);
+  };
+
+  const group = (titleKey, list) => (list.length
+    ? h("div", { class: "practice-group" }, h("h3", {}, titleKey), list.map(topicRow))
+    : null);
+
+  const setAll = on => () => {
+    enabled.clear();
+    if (on) topics.forEach(topic => enabled.add(topic.id));
+    rows.forEach(({ box }) => { box.checked = on; });
+    persist();
+    startButton.disabled = enabled.size === 0;
+  };
+
+  const muted = store.get().mutedQuestions ?? [];
+  const restore = muted.length
+    ? h("button", {
+      class: "link practice-restore", type: "button",
+      onclick: () => { if (confirm(t("restoreMutedConfirm"))) { store.clearMutedQuestions(); close(); } },
+    }, t("restoreMuted", { n: muted.length }))
+    : null;
+
+  overlay = h("div", { class: "overlay", onclick: e => { if (e.target === overlay) close(); } },
+    h("div", { class: "sheet practice-sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "practice-title" },
+      h("button", { class: "icon-btn close", type: "button", "aria-label": t("close"), onclick: () => close() }, icon("x", 20)),
+      h("div", { class: "sheet-head" }, h("div", {},
+        h("h2", { id: "practice-title" }, t("ankiMenuTitle")), h("p", { class: "muted" }, t("ankiMenuIntro")))),
+      h("div", { class: "practice-bulk" },
+        h("button", { class: "btn ai-small", type: "button", onclick: setAll(true) }, t("selectAll")),
+        h("button", { class: "btn ai-small", type: "button", onclick: setAll(false) }, t("deselectAll"))),
+      h("div", { class: "practice-groups" },
+        group(t("mod_amino"), topics.filter(topic => topic.group === "amino")),
+        group(t("mod_genetic"), topics.filter(topic => topic.group === "genetic")),
+        group(t("ankiGroupAi"), topics.filter(topic => topic.group === "ai"))),
+      h("div", { class: "practice-foot" }, restore, startButton)));
+  document.addEventListener("keydown", onEsc);
+  document.body.append(overlay);
+  startButton.focus();
+}
+
 function renderHome() {
   window.scrollTo(0, 0);
-  app.replaceChildren(h("div", { class: "page" }, header(), goalCard(),
+  const muted = store.get().mutedQuestions ?? [];
+  app.replaceChildren(h("div", { class: "page" }, header(), goalCard(), ankiBlock(), aiQueueBlock(),
     toolsBlock(), isGenetic() ? null : collection(), path(),
     h("footer", { class: "foot" }, h("p", { class: "muted" }, t(isGenetic() ? "sourcesGenetic" : "sources")),
-      h("button", { class: "link", onclick: () => { if (confirm(t("resetConfirm"))) { store.reset(); render(); } } }, t("reset")))));
+      h("div", { class: "foot-links" },
+        h("button", { class: "link", onclick: () => { if (confirm(t("resetConfirm"))) { store.reset(); render(); } } }, t("reset")),
+        muted.length
+          ? h("button", {
+            class: "link", onclick: () => { if (confirm(t("restoreMutedConfirm"))) { store.clearMutedQuestions(); render(); } },
+          }, t("restoreMuted", { n: muted.length }))
+          : null))));
 }
 
 // --- amino acid card ---------------------------------------------------------------------------------------
@@ -402,7 +676,18 @@ function openCard(a) {
 // --- lesson ----------------------------------------------------------------------------------------------------
 function startSession(lesson) {
   stopTutorChat();
-  const questions = makeGen().buildRound(lesson, ROUND_SIZE);
+  // a lesson builds its questions from the generator, a mixed round mixes every enabled topic, and the
+  // tailored-practice queue hands them in ready-made
+  const questions = Array.isArray(lesson.questions)
+    ? lesson.questions
+    : lesson.plan === "anki"
+      ? buildAnkiRound({
+        aas, progress: progressOf(), enabledTopicIds: enabledTopics(), aiQueue: store.aiQuestions(),
+        srsState: store.get().srs, muted: isMuted, n: ROUND_SIZE,
+      })
+      : makeGen().buildRound(lesson, ROUND_SIZE);
+  // every question of the round may have been hidden: there is nothing to practise, so stay home
+  if (!questions.length) { session = null; ui = null; view = "home"; render(); return; }
   session = { lesson, queue: questions, total: questions.length, done: 0, firstTotal: 0, firstCorrect: 0, xp: 0 };
   view = "lesson";
   render();
@@ -416,10 +701,15 @@ function quit() {
 
 function recordResult(q, correct, wrongIds = new Set()) {
   // q.keys are the spaced-repetition keys: one-letter codes for amino acids, codons in the genetic module
-  const keys = q.keys ?? q.aas;
+  const keys = q.keys ?? q.aas ?? [];
   if (!q.retry) {
     session.firstTotal += 1;
     if (correct) session.firstCorrect += 1;
+  }
+  // A mixed round has its own scheduler: XP comes from the 4-button rating and the old per-letter
+  // strength would only fight with the SM-2 intervals, so it is left alone there.
+  if (session.lesson.plan === "anki") return;
+  if (!q.retry) {
     if (q.type === "match") keys.forEach(id => store.recordAnswer([id], !wrongIds.has(id)));
     else store.recordAnswer(keys, correct);
   }
@@ -469,6 +759,7 @@ function renderLesson() {
   stopTutorChat();
   window.scrollTo(0, 0);
   const q = session.queue[0];
+  const anki = session.lesson.plan === "anki";
   const state = { selected: null, locked: false, mode: "check" };
   const footer = h("footer", { class: "lfoot" });
   const checkBtn = h("button", { class: "btn primary big", disabled: true, onclick: () => submit() }, t("check"));
@@ -477,11 +768,67 @@ function renderLesson() {
   let tutorController = null, tutorDisposed = false;
   let submittedAnswer = "";
   const matchAttempts = [];
+  let queueController = null;
   cancelTutorChat = () => {
     tutorDisposed = true;
     tutorController?.abort();
     tutorController = null;
+    queueController?.abort();
+    queueController = null;
   };
+
+  // The 4 Anki buttons: each shows the interval the scheduler would set, so the choice is informed.
+  function ankiRatings(correct) {
+    const preview = store.previewSrs(q.srsKey);
+    const row = h("div", { class: "anki-ratings", role: "group", "aria-label": t("ankiTitle") },
+      ["again", "hard", "good", "easy"].map((rating, i) => h("button", {
+        class: `btn rating ${rating}${!correct && rating === "again" ? " suggested" : ""}`, type: "button",
+        "data-rating": rating, "aria-label": `${t(rating)} – ${preview[rating]}`,
+        onclick: () => rateAnki(rating),
+      }, h("span", { class: "rating-key" }, String(i + 1)),
+      h("span", { class: "rating-label" }, t(rating)),
+      h("span", { class: "rating-next" }, preview[rating]))));
+    return row;
+  }
+
+  // A rating is the only thing that moves an item: it schedules it, pays the XP and moves on.
+  function rateAnki(rating) {
+    stopTutorChat();
+    const gain = rating === "good" || rating === "easy" ? XP_CORRECT : rating === "hard" ? XP_RETRY : 0;
+    store.rateSrs(q.srsKey, rating);
+    if (gain) { session.xp += gain; store.addXp(gain); }
+    session.queue.shift();
+    if (rating === "again") {
+      // re-inserted later in this very round, so a lapse is practised again before the session ends
+      session.queue.push({ ...q, retry: true, __correct: undefined });
+    } else {
+      session.done += 1;
+    }
+    if (!session.queue.length) return finishLesson();
+    render();
+  }
+
+  // "Do not ask this question again": hides the question everywhere, drops it from this round (and any
+  // queued retry copy of it) and moves straight on, so the progress bar stays honest.
+  function muteCurrent() {
+    const current = session?.queue[0];
+    if (!current) return;
+    stopTutorChat();
+    const key = current.muteKey ?? current.srsKey;
+    if (key) store.muteQuestion(key);
+    if (current.aiQueueId) store.removeAiQuestion(current.aiQueueId);
+    // the current question and every queued retry copy of it leave the round
+    session.queue = key
+      ? session.queue.filter(item => (item.muteKey ?? item.srsKey) !== key)
+      : session.queue.slice(1);
+    session.total = Math.max(session.done, session.total - 1);
+    if (!session.queue.length) {
+      if (session.done > 0) return finishLesson();
+      session = null; ui = null; view = "home"; render();
+      return;
+    }
+    render();
+  }
 
   function showFeedback(correct) {
     state.locked = true; state.mode = "feedback";
@@ -492,9 +839,13 @@ function renderLesson() {
       !correct && q.correctLabel ? h("div", { class: "fb-answer" }, t("answerIs", { a: q.correctLabel })) : null,
       q.explain ? h("div", { class: "fb-explain" },
         h("b", { class: "fb-why" }, t("why")), h("span", { class: "fb-text" }, q.explain)) : null);
-    const nextButton = h("button", { class: `btn big ${correct ? "primary" : "danger"}`, type: "button", onclick: advance }, t("next"));
-    footer.replaceChildren(feedback, nextButton);
-    // the AI panel is appended after the Next button, so the first .btn of the footer stays the answer action
+    // A mixed round rates the item instead of continuing: no single Next button there.
+    const nextButton = anki
+      ? null
+      : h("button", { class: `btn big ${correct ? "primary" : "danger"}`, type: "button", onclick: advance }, t("next"));
+    const ratings = anki ? ankiRatings(correct) : null;
+    footer.replaceChildren(feedback, ...(ratings ? [ratings] : [nextButton]));
+    // the AI panel is appended after the answer action, so the first .btn of the footer stays the answer action
     if (!store.get().aiKey) {
       footer.append(h("button", { class: "btn ai-setup", type: "button", onclick: openAiSettings }, t("aiSetup")));
     } else {
@@ -502,7 +853,11 @@ function renderLesson() {
       footer.append(tutor.element);
       tutor.start();
     }
-    nextButton.focus();
+    // a wrong answer suggests "Again", a right one leads with "Good"; any of the four stays available
+    const focusTarget = ratings
+      ? ratings.querySelector(".suggested") ?? ratings.querySelector(".rating.good") ?? ratings.firstChild
+      : nextButton;
+    focusTarget.focus();
   }
 
   function createTutorChat(correct) {
@@ -528,8 +883,12 @@ function renderLesson() {
       h("div", { class: "ai-chat-head" }, icon("ai", 17), h("b", {}, t("aiChatTitle"))),
       log, h("div", { class: "ai-composer" }, followUp, sendButton));
 
+    // The tutor answers in Markdown: it is rendered as HTML for the assistant, while everything the
+    // learner types (and every error message) stays plain, escaped text.
     function appendMessage(role, text) {
-      const bubble = h("div", { class: `ai-message ${role}` }, text);
+      const bubble = h("div", { class: `ai-message ${role}` });
+      if (role === "assistant") bubble.innerHTML = renderMarkdown(text);
+      else bubble.textContent = text;
       log.append(bubble);
       log.scrollTop = log.scrollHeight;
       return bubble;
@@ -540,7 +899,7 @@ function renderLesson() {
       sendButton.disabled = busy || !followUp.value.trim();
     }
 
-    async function requestTutor() {
+    async function requestTutor(followUpRequest = false) {
       tutorController?.abort();
       const controller = new AbortController();
       tutorController = controller;
@@ -556,6 +915,7 @@ function renderLesson() {
         if (tutorDisposed || controller.signal.aborted) return;
         chatHistory.push({ role: "assistant", content });
         appendMessage("assistant", content);
+        if (followUpRequest) maybeGeneratePractice();
       } catch (error) {
         if (tutorDisposed || error?.name === "AbortError") return;
         const bubble = appendMessage("error", error.message);
@@ -569,13 +929,44 @@ function renderLesson() {
       }
     }
 
+    // Opt-in and only on an explicit follow-up: the concept the student just asked about becomes a
+    // question in their own practice queue. Failure is silent apart from a short note — the tutor
+    // answer above it must never be affected.
+    async function maybeGeneratePractice() {
+      const settings = store.get();
+      if (tutorDisposed || !settings.aiAdaptiveQueue || !settings.aiKey || !settings.aiModel) return;
+      queueController?.abort();
+      const controller = new AbortController();
+      queueController = controller;
+      const note = h("div", { class: "ai-queue-note", role: "status", "aria-live": "polite" },
+        h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiQueueGenerating"));
+      log.append(note);
+      log.scrollTop = log.scrollHeight;
+      try {
+        const questions = await generateTailoredQuestions({
+          apiKey: settings.aiKey, baseUrl: settings.aiBaseUrl, model: settings.aiModel,
+          lang: getLang(), chatHistory, signal: controller.signal,
+        });
+        if (tutorDisposed || controller.signal.aborted) return;
+        const added = store.enqueueAiQuestions(questions);
+        note.replaceChildren(h("span", {}, t("aiQueueAdded", { n: added })),
+          h("span", { class: "muted" }, ` ${t("aiQueueOpen")}`));
+      } catch (error) {
+        if (tutorDisposed || error?.name === "AbortError") return;
+        note.textContent = t("aiQueueFailed");
+        note.classList.add("error");
+      } finally {
+        if (queueController === controller) queueController = null;
+      }
+    }
+
     function sendFollowUp() {
       const text = followUp.value.trim();
       if (!text || tutorController || tutorDisposed) return;
       chatHistory.push({ role: "user", content: text });
       appendMessage("user", text);
       followUp.value = "";
-      requestTutor();
+      requestTutor(true);
     }
     followUp.addEventListener("input", () => { sendButton.disabled = !followUp.value.trim() || Boolean(tutorController); });
     setBusy(false);
@@ -613,9 +1004,22 @@ function renderLesson() {
     showFeedback(correct);
   }
 
+  // A mixed round shows where the item comes from and how well it is already known.
+  function ankiBadge() {
+    const entry = store.srsEntry(q.srsKey);
+    const stateKey = entry.reps === 0 ? "badgeNew" : entry.intervalDays < 1 ? "badgeLearning" : "badgeReview";
+    const stateClass = entry.reps === 0 ? "is-new" : entry.intervalDays < 1 ? "is-learning" : "is-review";
+    return h("div", { class: "q-badge" },
+      h("span", { class: "q-topic" }, q.topicLabel ?? t("ankiTitle")),
+      h("span", { class: `q-state ${stateClass}` }, t(stateKey)),
+      entry.reps > 0 ? h("span", { class: "q-interval" }, intervalText(entry.intervalDays)) : null);
+  }
+
   const heading = h("div", { class: "q-head" },
+    anki ? ankiBadge() : null,
     h("p", { class: "q-prompt" }, q.prompt),
     q.big ? h("div", { class: `q-big ${q.bigStyle ?? "word"}` }, q.big) : null);
+
   const structureHost = q.smiles ? h("div", { class: "structure-host q-structure" }) : null;
 
   if (q.type === "choice") {
@@ -688,7 +1092,11 @@ function renderLesson() {
   const screen = h("div", { class: "lesson" },
     h("div", { class: "ltop" },
       h("button", { class: "icon-btn", "aria-label": t("quit"), onclick: quit }, icon("x", 22)),
-      h("div", { class: "bar" }, h("i", { style: `width:${100 * session.done / session.total}%` }))),
+      h("div", { class: "bar" }, h("i", { style: `width:${100 * session.done / session.total}%` })),
+      // every mode (normal lessons and mixed rounds alike) can hide the question on screen for good
+      h("button", {
+        class: "icon-btn dont-ask", "aria-label": t("dontAskAgain"), title: t("dontAskAgain"), onclick: muteCurrent,
+      }, icon("eyeOff", 20))),
     h("main", { class: "lmain" }, heading, structureHost, body),
     footer);
   app.replaceChildren(screen);
@@ -697,10 +1105,17 @@ function renderLesson() {
 
   ui = {
     enter() {
-      if (state.mode === "feedback") advance();
+      // in a mixed round Enter/Space mean the Anki default: Good
+      if (state.mode === "feedback") (anki ? rateAnki("good") : advance());
       else if (!checkBtn.disabled && q.type !== "match") submit();
     },
     digit(n) {
+      // 1-4 rate the item in a mixed round; in every other lesson they pick a multiple-choice option
+      if (anki && state.mode === "feedback") {
+        const rating = ["again", "hard", "good", "easy"][n - 1];
+        if (rating) rateAnki(rating);
+        return;
+      }
       if (q.type === "choice" && !state.locked && options[n - 1]) options[n - 1].click();
     },
   };
@@ -709,10 +1124,13 @@ function renderLesson() {
 function finishLesson() {
   const accuracy = session.firstTotal ? session.firstCorrect / session.firstTotal : 1;
   const stars = accuracy >= 0.9 ? 3 : accuracy >= 0.7 ? 2 : 1;
-  const bonus = 20 + (accuracy === 1 ? 10 : 0);
-  store.addXp(bonus);
+  // scaled by the round length: a tailored-practice round can hold a single question, and it must not
+  // pay the full lesson bonus
+  const bonus = Math.round((20 + (accuracy === 1 ? 10 : 0)) * Math.min(1, session.total / ROUND_SIZE));
+  store.addXp(bonus);                       // also updates the daily streak
   session.xp += bonus;
-  if (!["review", "codonreview"].includes(session.lesson.plan)) store.completeLesson(session.lesson.id, stars);
+  // a mixed round is not a lesson of the path, so it must not unlock the next node
+  if (!["review", "codonreview", "aiqueue", "anki"].includes(session.lesson.plan)) store.completeLesson(session.lesson.id, stars);
   session.result = { accuracy, stars };
   view = "result";
   ui = null;
@@ -732,7 +1150,7 @@ function renderResult() {
       h("div", {}, h("b", {}, String(store.currentStreak())), h("span", { class: "muted" }, t("days")))),
     h("div", { class: "result-actions" },
       h("button", { class: "btn primary big", onclick: () => { session = null; view = "home"; render(); } }, t("toPath")),
-      h("button", { class: "btn big", onclick: () => startSession(lesson) }, t("again")))));
+      h("button", { class: "btn big", onclick: () => startSession(lesson) }, t("practiseAgain")))));
 }
 
 // --- genetic code: codon wheel ---------------------------------------------------------------------
@@ -1011,7 +1429,7 @@ function renderSprint() {
             h("div", { class: "codonchips" }, missed.map(one => h("span", { class: "codonchip" }, `${one} · ${nameOf(byOne[one])}`))))
           : h("p", {}, t("sprint_clean")),
         h("div", { class: "result-actions" },
-          h("button", { class: "btn primary big", onclick: openSprint }, t("again")),
+          h("button", { class: "btn primary big", onclick: openSprint }, t("practiseAgain")),
           h("button", { class: "btn big", onclick: backHome }, t("toPath"))))));
   }
 
@@ -1043,6 +1461,9 @@ function render() {
   else renderHome();
 }
 
+// a form field or a dialog owns the keyboard: digits there are text, not answers
+const isTypingTarget = el => Boolean(el) && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
+
 function onKey(e) {
   // an open dialog owns the keyboard, and a handler that already acted (the AI chat composer) stops here
   if (document.querySelector(".overlay") || e.defaultPrevented) return;
@@ -1055,7 +1476,8 @@ function onKey(e) {
   if (view !== "lesson" || !ui || e.metaKey || e.ctrlKey) return;
   // Enter must also work while the answer input has the focus (typed amino acid names are submitted this way)
   if (e.key === "Enter") { e.preventDefault(); ui.enter(); }
-  else if (/^[1-9]$/.test(e.key) && e.target.tagName !== "INPUT") ui.digit(Number(e.key));
+  // 1-4 also rate an item in a mixed round, unless the learner is typing in the tutor chat
+  else if (/^[1-9]$/.test(e.key) && !isTypingTarget(e.target)) ui.digit(Number(e.key));
 }
 
 async function init() {
@@ -1075,4 +1497,5 @@ async function init() {
   render();
 }
 
-init();
+// js/tests.js imports renderMarkdown from this module; without the app shell there is nothing to start
+if (app) init();

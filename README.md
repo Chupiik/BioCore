@@ -33,13 +33,23 @@ BioCore connects the two using modern learning science (spaced repetition, activ
 
 * Codon wheel: click a codon to see its amino acid, and the other way round.
 
-* Concept quiz instead of memorising all 64 codons: only the start codon (AUG) and the three stop codons are drilled. Everything else is taught from first principles — the degenerate ("wobble") third base, the four classes of mutation (silent, missense, nonsense, frameshift) and how the ribosome finds the reading frame and the open reading frame in an mRNA.
+* Concept quiz instead of memorising all 64 codons: only the start codon (AUG) and the three stop codons are drilled. Everything else is taught from first principles — the degenerate ("wobble") third base, the four classes of mutation (silent, missense, nonsense, frameshift), the properties of the code (degenerate but unambiguous, read in non-overlapping triplets, nearly universal) and how the ribosome finds the reading frame and the open reading frame in an mRNA.
+
+* Whenever a question needs the meaning of a sense codon, the prompt states it (`GCA = Alanine (A)`), so the learner applies the code to a sequence instead of recalling a table. Only AUG and UAA/UAG/UGA are ever expected from memory.
 
 * A lesson is applied, not recited. Ten questions about "AUG" would be ten definitions, so every lesson declares a mix of formats: find the codon in a short sequence (`GAUGCA` vs `GCAUGC`), trap the DNA spelling (`ATG` is not an mRNA start codon), translate a three-codon ORF into a peptide (`AUG GCA UAG` → Met–Ala–Stop, picked or typed), read a sequence after a one-base deletion, and pick which change creates a premature stop or leaves the protein untouched. No two questions of the same format ever follow each other.
 
 * Every answer comes with a written explanation of *why*, shown whether the answer was right or wrong.
 
 * Translate & Mutate it: take a piece of real human mRNA, find the start codon and reading frame in a 3-tier visualizer. Delete a single nucleotide to instantly watch the reading frame shift and cause a premature stop.
+
+**AI tutor (bring your own e-INFRA AI key)**
+
+* After every answer, an optional AI tutor explains why the answer was right or wrong and answers follow-up questions, in English, Czech or Slovak.
+
+* Opt-in tailored practice: when the setting is on and an API key is configured, a follow-up question in the tutor chat is turned into 1–2 multiple-choice questions about exactly that concept. They are stored in a personal practice queue in this browser, where they can be practised, skipped or deleted one by one, or cleared. The queue is capped at 30 items and is cleared when learning progress is reset; the AI settings and the opt-in choice are kept.
+
+* The tutor's answers are rendered as formatted Markdown (bold, italic, inline code for codons and sequences, lists, code blocks). The text is HTML-escaped before anything is formatted, so a model can never inject a tag or a script into the page.
 
 **Protein Function from 3D Active Sites module**
 
@@ -52,6 +62,10 @@ BioCore connects the two using modern learning science (spaced repetition, activ
 * A universal flashcard engine to cover the breadth of remaining exam topics (Data Management, Epistemology, etc.).
 
 * Dynamically mixes topics to simulate the rapid context-switching of an oral exam, with mandatory explanatory feedback if a question is answered incorrectly.
+
+* **Mixed Practice (Anki SRS):** one round draws from every module at once — amino acid lessons, genetic-code lessons and your personal AI practice queue — using an Anki-style 4-button self-rating (`Again`, `Hard`, `Good`, `Easy`) on top of an SM-2 scheduler. Each button shows the interval it would set, `Again` puts the item back into the current round, and repeated `Easy` answers push an item exponentially further into the future (4 d → 10 d → weeks → months). Due items come first, then unseen ones. A **Practice Menu** decides which topics take part, and the choice is saved in this browser.
+
+* **"Do not ask this question again":** any question, in a lesson or in a mixed round, can be hidden for good with one click — even before answering. Hidden questions never come back; the home page and the Practice Menu offer *Restore hidden questions (n)* when you change your mind.
 
 **Gamification and progress (all modules)**
 
@@ -130,3 +144,15 @@ and a simple command-line quiz: "one-letter code → name".
 
 Run all automatic tests (needs Google Chrome and internet): `.venv/bin/python run_tests.py`.
 What they cover, and a checklist for testing by hand, is in [TESTING.md](TESTING.md).
+
+## Running locally
+
+Serve the folder over HTTP (ES modules do not load from `file://`), for example `python -m http.server 8000`, then open
+`http://localhost:8000/`.
+
+The app has no build step, so the browser must be told when a module changed: every local module import, and the
+`<script type="module">` tag in `index.html`, `tests.html` and `e2e.html`, carries the same cache-busting tag
+(`?v=...`). **Bump that string in all of them at once** when you edit any file in `js/`. If only some of the URLs
+change, the browser can mix a new entry file with a stale cached module and refuse to start with an error such as
+`does not provide an export named ...`. A one-off hard reload (Ctrl+Shift+R) clears an older page that was opened
+before the change.

@@ -1,6 +1,6 @@
 // Clicks through the whole app in an iframe, the way a learner would, and checks what appears on screen.
-import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js";
-import { setLang, LANGS, t } from "./i18n.js";
+import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js?v=20261206a";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206a";
 
 const KEY = "biocore.aminoacids.v2";
 const BACKUP = "biocore.e2e.backup";
@@ -311,6 +311,79 @@ async function smallScreen() {
   frame.style.width = "";
 }
 
+// --- mixed practice (Anki SRS) and hidden questions -----------------------------------------------
+async function practiceMenu() {
+  where = "practice menu";
+  await chooseModule("amino");
+  check(Boolean($(".anki")), "the Mixed Practice card is missing on the home screen");
+  click($$(".anki-actions .btn")[1], "topics");
+  check(Boolean($(".practice-sheet")), "the practice menu did not open");
+  const boxes = () => $$(".practice-topic input");
+  check(boxes().length >= 16, `the practice menu lists only ${boxes().length} topics`);
+  check(boxes().every(b => b.checked), "every topic is enabled by default");
+  check($$(".practice-group").length >= 2, "the practice menu does not group the topics by module");
+  click($$(".practice-bulk .btn")[1], "deselect all");
+  check(boxes().every(b => !b.checked), "deselect all did not clear the boxes");
+  check(Boolean($(".practice-foot .btn").disabled), "Start Practice is enabled with no topic selected");
+  click($$(".practice-bulk .btn")[0], "select all");
+  check(boxes().every(b => b.checked), "select all did not check every topic");
+  click($(".practice-sheet .close"), "close the practice menu");
+  check(!$(".practice-sheet"), "the practice menu did not close");
+  checkScreen("home after the practice menu");
+}
+
+async function playAnkiRound(label) {
+  where = label;
+  let n = 0;
+  while ($(".lesson") && n < 80) {
+    checkScreen("mixed practice question");
+    check(Boolean($(".q-badge")), "a mixed-practice question shows no topic/state badge");
+    await answerQuestion();
+    check(Boolean($(".lfoot .ai-setup")), "the AI tutor is not offered inside a mixed round");
+    const ratings = $$(".anki-ratings .rating");
+    check(ratings.length === 4, `expected 4 rating buttons, found ${ratings.length}`);
+    check(ratings.every(b => /\d/.test(b.querySelector(".rating-next")?.textContent ?? "")),
+      "a rating button does not show its next interval");
+    if (!$(".lfoot").classList.contains("good"))
+      check(Boolean($(".rating.suggested")), "Again is not suggested after a wrong answer");
+    click(ratings[2], "Good");                        // always Good, so the round always ends
+    await wait(0);
+    n += 1;
+  }
+  check(Boolean($(".result")), `the mixed round did not reach the result screen after ${n} questions`);
+  checkScreen("mixed practice result");
+  click($(".result-actions .btn.primary"), "back to path");
+  await wait(0);
+}
+
+async function hideQuestion() {
+  where = "hide a question";
+  await chooseModule("amino");
+  click($(".node"), "lesson");
+  await wait(0);
+  const shown = () => `${$(".q-prompt")?.textContent} ${$(".q-big")?.textContent ?? ""}`;
+  const before = shown();
+  click($(".dont-ask"), "do not ask this question again");
+  await wait(0);
+  check((saved().mutedQuestions ?? []).length === 1, "the question was not hidden");
+  check(Boolean($(".lesson")) || Boolean($(".result")), "hiding a question left the screen empty");
+  check(shown() !== before, "hiding a question did not move on to another one");
+  click($(".ltop .icon-btn"), "quit");
+  await wait(0);
+  check(Boolean($(".page")), "quitting the lesson did not return home");
+  const links = $$(".foot-links .link");
+  check(links.length === 2, "the Restore hidden questions link is missing in the footer");
+  click(links[1], "restore hidden questions");
+  await wait(0);
+  check((saved().mutedQuestions ?? []).length === 0, "the hidden questions were not restored");
+  check($$(".foot-links .link").length === 1, "the restore link is still shown after restoring");
+  where = "mixed practice round";
+  click($(".anki-actions .btn.primary"), "start practice");
+  await wait(0);
+  check(Boolean($(".lesson")), "the mixed practice round did not start");
+  await playAnkiRound("mixed practice round");
+}
+
 // --- run -------------------------------------------------------------------------------------------
 const store = window.localStorage;
 // an interrupted earlier run left the learner's progress in the backup: keep that one
@@ -320,7 +393,7 @@ try {
   setLang("en");
   await loadApp();
   for (const step of [aminoCards, () => lessons("amino", AMINO_UNITS), () => lessons("genetic", GENETIC_UNITS),
-    sprint, wheel, translateTool, settings, smallScreen]) {
+    sprint, wheel, translateTool, settings, smallScreen, practiceMenu, hideQuestion]) {
     try {
       await step();
     } catch (e) {

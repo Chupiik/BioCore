@@ -3,6 +3,7 @@
   --text: #eef1fb; --muted: #98a2c0;
   --primary: #5b8cff; --primary-d: #3a63cc; --on-primary: #fff;
   --good: #3ddc97; --good-bg: #123a2c; --bad: #ff6b7a; --bad-bg: #40202a; --bad-d: #c94457; --gold: #ffcf5c;
+  --warn: #ffcf5c;
   --c-aliphatic: #34c38f; --c-aromatic: #9b7bf2; --c-sulfur: #f2c14e; --c-hydroxyl: #f28b4e;
   --c-basic: #4f8ff7; --c-acidic: #ee5d6c; --c-amide: #35b9d6;
   --shadow: 0 10px 30px rgba(0, 0, 0, .35);
@@ -12,6 +13,7 @@
   --text: #1a2038; --muted: #5d6785;
   --primary: #3d6df2; --primary-d: #2548b8;
   --good: #1a9d64; --good-bg: #dcf6ea; --bad: #d8394d; --bad-bg: #fde4e8; --bad-d: #a82a3b; --gold: #e0a100;
+  --warn: #8f6100;
   --c-aliphatic: #1fa874; --c-aromatic: #7a55e0; --c-sulfur: #d49a00; --c-hydroxyl: #e0702a;
   --c-basic: #2f6fe0; --c-acidic: #d8394d; --c-amide: #16a0c0;
   --shadow: 0 10px 30px rgba(30, 40, 90, .12);
@@ -283,6 +285,38 @@ textarea.ai-control { min-height: 82px; resize: vertical; }
   color: var(--text); font-size: .76rem; font-weight: 600; text-align: left;
 }
 
+/* ---- opt-in tailored practice queue --------------------------------------------------------- */
+.ai-toggle { display: flex; align-items: flex-start; gap: 9px; font-size: .88rem; font-weight: 700; cursor: pointer; }
+.ai-checkbox { width: 17px; height: 17px; margin: 2px 0 0; accent-color: var(--primary); flex: none; cursor: inherit; }
+.ai-checkbox:disabled { cursor: default; }
+.ai-queue-note {
+  width: fit-content; max-width: 100%; display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  font-size: .82rem; color: var(--muted);
+}
+.ai-queue-note.error { color: var(--bad); }
+.ai-queue {
+  padding: 16px 18px; border-radius: 20px; background: var(--surface);
+  border: 2px solid color-mix(in srgb, var(--primary) 55%, var(--line));
+}
+.queue-head { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+.queue-head > div { flex: 1 1 220px; display: grid; gap: 2px; }
+.queue-head .muted { font-size: .8rem; }
+.queue-list { display: grid; gap: 10px; }
+.queue-item {
+  display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line);
+}
+.queue-text { flex: 1 1 240px; min-width: 0; display: grid; gap: 4px; font-size: .9rem; }
+.queue-text p { overflow-wrap: anywhere; }
+.queue-tag { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--primary); }
+.queue-big {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .82rem; font-weight: 700;
+  color: var(--muted); overflow-wrap: anywhere;
+}
+.queue-actions { display: flex; align-items: center; gap: 10px; }
+.queue-skip { font-size: .82rem; }
+.ai-queue > .btn.primary { justify-self: start; }
+
 /* ---- result ---------------------------------------------------------------------------------------------- */
 .result { min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 22px; padding: 24px; text-align: center; }
 .trophy { display: flex; gap: 6px; color: color-mix(in srgb, var(--muted) 35%, transparent); }
@@ -421,6 +455,107 @@ textarea.ai-control { min-height: 82px; resize: vertical; }
   .matchgrid { gap: 10px; }
   .goal-actions .btn { flex: 1; }
   .kvs { grid-template-columns: 1fr; }
+}
+/* ---- mixed practice (Anki SRS) -------------------------------------------------------------- */
+.anki { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 16px 20px; box-shadow: var(--shadow); }
+.anki-icon {
+  width: 44px; height: 44px; flex: none; border-radius: 14px; display: grid; place-items: center;
+  color: var(--on-primary); background: linear-gradient(135deg, var(--primary), var(--c-aromatic));
+  box-shadow: 0 3px 0 var(--primary-d);
+}
+.anki-text { flex: 1 1 200px; min-width: 0; display: grid; gap: 2px; }
+.anki-text .muted { font-size: .82rem; }
+.anki-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+
+/* the location/state badge above a mixed-practice question */
+.q-badge { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: .74rem; font-weight: 700; }
+.q-topic { text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.q-state { padding: 3px 9px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
+.q-state.is-new { background: color-mix(in srgb, var(--primary) 20%, transparent); color: var(--primary); }
+.q-state.is-learning { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+.q-state.is-review { background: color-mix(in srgb, var(--good) 20%, transparent); color: var(--good); }
+.q-interval { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* the "do not ask this question again" control sits next to the progress bar */
+.dont-ask { flex: none; color: var(--muted); }
+.dont-ask:hover { color: var(--bad); border-color: var(--bad); }
+
+/* the four Anki ratings, each with the interval it would set */
+.anki-ratings { flex: 0 0 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.rating { display: grid; justify-items: center; gap: 1px; padding: 9px 6px; border-radius: 14px; border-width: 2px; }
+.rating-key {
+  font-size: .66rem; font-weight: 700; opacity: .7; width: 18px; height: 18px; border-radius: 6px;
+  display: grid; place-items: center; border: 1px solid currentColor;
+}
+.rating-label { font-size: .95rem; font-weight: 800; }
+.rating-next { font-size: .72rem; opacity: .85; font-variant-numeric: tabular-nums; }
+.rating.again {
+  background: color-mix(in srgb, var(--bad) 20%, var(--surface)); border-color: var(--bad); color: var(--bad);
+  box-shadow: 0 3px 0 var(--bad-d);
+}
+.rating.hard {
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface)); border-color: var(--warn); color: var(--warn);
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--warn) 55%, #000);
+}
+.rating.good { background: var(--primary); border-color: var(--primary); color: var(--on-primary); box-shadow: 0 3px 0 var(--primary-d); }
+.rating.easy {
+  background: color-mix(in srgb, var(--good) 18%, var(--surface)); border-color: var(--good); color: var(--good);
+  box-shadow: 0 3px 0 color-mix(in srgb, var(--good) 60%, #000);
+}
+.rating.suggested { outline: 3px solid color-mix(in srgb, var(--bad) 45%, transparent); outline-offset: 2px; }
+
+/* ---- practice menu (modal) ------------------------------------------------------------------- */
+.practice-sheet { width: min(560px, 100%); }
+.practice-bulk { display: flex; gap: 8px; flex-wrap: wrap; }
+.practice-groups { display: grid; gap: 14px; }
+.practice-group { display: grid; gap: 4px; }
+.practice-group h3 {
+  margin: 0 0 2px; font-size: .74rem; text-transform: uppercase; letter-spacing: .07em; color: var(--muted);
+}
+.practice-topic {
+  display: flex; align-items: center; gap: 9px; padding: 6px 10px; border-radius: 10px;
+  background: var(--surface-2); font-size: .88rem; cursor: pointer;
+}
+.practice-topic:hover { background: color-mix(in srgb, var(--primary) 12%, var(--surface-2)); }
+.practice-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.practice-count {
+  flex: none; min-width: 22px; text-align: center; font-size: .74rem; font-weight: 700;
+  border-radius: 999px; padding: 1px 7px; background: var(--surface);
+}
+.practice-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.practice-restore { font-size: .8rem; }
+.foot-links { display: flex; gap: 16px; flex-wrap: wrap; }
+
+/* ---- Markdown inside AI tutor bubbles -------------------------------------------------------- */
+.ai-message.assistant { white-space: normal; }
+.ai-message.assistant p { margin: 0 0 .5em; }
+.ai-message.assistant p:last-child { margin-bottom: 0; }
+.ai-message.assistant h4 { margin: .55em 0 .25em; font-size: .92rem; }
+.ai-message.assistant h4:first-child { margin-top: 0; }
+.ai-message.assistant ul,
+.ai-message.assistant ol { margin: .3em 0 .55em; padding-left: 1.25em; }
+.ai-message.assistant li { margin: .12em 0; }
+.ai-message.assistant li::marker { color: var(--c, var(--primary)); }
+.ai-message.assistant strong { font-weight: 780; color: var(--text); }
+.ai-message.assistant em { font-style: italic; }
+.ai-message.assistant code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .86em;
+  padding: .08em .35em; border-radius: 5px; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--c, var(--primary)) 16%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--c, var(--primary)) 28%, var(--line));
+}
+.ai-message.assistant pre {
+  margin: .45em 0 .55em; padding: 9px 11px; border-radius: 10px; overflow-x: auto;
+  background: var(--bg); border: 1px solid var(--line);
+}
+.ai-message.assistant pre code {
+  display: block; padding: 0; border: 0; background: none; font-size: .82rem; white-space: pre;
+}
+
+@media (max-width: 560px) {
+  .anki-ratings { grid-template-columns: repeat(2, 1fr); }
+  .anki-actions .btn { flex: 1; }
+  .practice-foot > .btn { flex: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
