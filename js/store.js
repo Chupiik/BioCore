@@ -11,6 +11,11 @@ export const MODULES = ["amino", "genetic"];
 const fresh = () => ({
   xp: 0, streak: 0, lastDay: null, dayXp: {}, goal: 50,
   lang: "en", theme: "dark",
+  aiKey: "",
+  aiBaseUrl: "https://chat.ai.e-infra.cz/api/v1",
+  aiModel: "",
+  aiStyle: "concise",       // "concise" | "detailed" | "socratic"
+  aiCustomPrompt: "",
   activeModule: "amino",   // "amino" | "genetic": the module the user was last in
   // one-letter amino acid code ("K") or three-letter codon ("AUG") -> { s: strength 0-5, t: time last answered }
   aa: {},
@@ -42,7 +47,17 @@ export const getModule = () => (MODULES.includes(state.activeModule) ? state.act
 export function setModule(id) { state.activeModule = MODULES.includes(id) ? id : "amino"; save(); }
 
 export function reset() {
-  state = { ...fresh(), lang: state.lang, theme: state.theme, activeModule: getModule() };
+  state = {
+    ...fresh(),
+    lang: state.lang,
+    theme: state.theme,
+    activeModule: getModule(),
+    aiKey: state.aiKey,
+    aiBaseUrl: state.aiBaseUrl,
+    aiModel: state.aiModel,
+    aiStyle: state.aiStyle,
+    aiCustomPrompt: state.aiCustomPrompt,
+  };
   save();
 }
 

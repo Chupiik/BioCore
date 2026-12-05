@@ -1,4 +1,5 @@
 import * as store from "./store.js";
+import { fetchModels, sendChat } from "./ai.js";
 import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js";
 import {
   AMINO_UNITS, GENETIC_UNITS, BASES, CHEM, CODONS, GENETIC_CODE, START_CODON,
@@ -19,6 +20,7 @@ let byOne = {};             // one-letter code -> amino acid record (filled by i
 let view = "home";          // home | lesson | result | wheel | translate | sprint
 let session = null;
 let ui = null;              // handlers of the question on screen (used by the keyboard)
+let cancelTutorChat = null; // aborts and detaches the active question's AI request
 
 // --- tiny DOM helper -------------------------------------------------------------------------------
 function h(tag, attrs = {}, ...kids) {
@@ -45,6 +47,7 @@ const ICONS = {
   back: '<path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M15 4.5 7.5 12l7.5 7.5"/>',
   wheel: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="4.5" r="2.2" fill="currentColor"/><circle cx="19.5" cy="12" r="2.2" fill="currentColor"/><circle cx="12" cy="19.5" r="2.2" fill="currentColor"/><circle cx="4.5" cy="12" r="2.2" fill="currentColor"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/>',
   dna: '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 3c0 6 8 6 8 12s-8 6-8 6M16 3c0 6-8 6-8 12s8 6 8 6"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.3 7.5h5.4M9.3 12h5.4M9.3 16.5h5.4"/>',
+  ai: '<rect x="4" y="7" width="16" height="13" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 3v4M8 12v2m8-2v2M9 17h6M2 11v4m20-4v4"/>',
 };
 function icon(name, size = 18) {
   const span = document.createElement("span");
@@ -65,8 +68,14 @@ const activeModule = () => store.getModule();
 const isGenetic = () => activeModule() === "genetic";
 const unitsOf = () => (isGenetic() ? GENETIC_UNITS : AMINO_UNITS);
 
+function stopTutorChat() {
+  if (cancelTutorChat) cancelTutorChat();
+  cancelTutorChat = null;
+}
+
 function switchModule(id) {
   if (activeModule() === id) return;
+  stopTutorChat();
   store.setModule(id);
   session = null; ui = null; view = "home";
   render();
@@ -124,6 +133,141 @@ function themeButton() {
   }, icon(store.get().theme === "dark" ? "sun" : "moon", 20));
 }
 
+function syncAiButtons() {
+  document.querySelectorAll(".ai-settings-btn").forEach(button =>
+    button.classList.toggle("configured", Boolean(store.get().aiKey)));
+}
+
+function aiSettingsButton() {
+  return h("button", {
+    class: `icon-btn ai-settings-btn${store.get().aiKey ? " configured" : ""}`,
+    "aria-label": t("aiSettings"), title: t("aiSettings"), onclick: openAiSettings,
+  }, icon("ai", 20), h("i", { class: "ai-dot", "aria-hidden": "true" }));
+}
+
+function openAiSettings() {
+  const previousFocus = document.activeElement;
+  const config = { ...store.get() };
+  let overlay;
+  const close = () => {
+    overlay.remove();
+    document.removeEventListener("keydown", onEsc);
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  const onEsc = e => { if (e.key === "Escape") { e.preventDefault(); close(); } };
+  const field = (id, label, control, note) => h("div", { class: "ai-field" },
+    h("label", { for: id }, label), control, note ?? null);
+  const status = h("p", { class: "ai-status muted", role: "status", "aria-live": "polite" });
+  const setStatus = (text, error = false) => {
+    status.textContent = text;
+    status.classList.toggle("error", error);
+  };
+
+  const keyInput = h("input", {
+    id: "ai-key", class: "ai-control", type: "password", value: config.aiKey,
+    autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+    oninput: () => { store.set("aiKey", keyInput.value.trim()); syncAiButtons(); },
+  });
+  const visibilityButton = h("button", {
+    class: "btn ai-small", type: "button", onclick: () => {
+      const show = keyInput.type === "password";
+      keyInput.type = show ? "text" : "password";
+      visibilityButton.textContent = t(show ? "aiHideKey" : "aiShowKey");
+    },
+  }, t("aiShowKey"));
+  const clearButton = h("button", {
+    class: "btn ai-small", type: "button", onclick: () => {
+      keyInput.value = "";
+      store.set("aiKey", "");
+      syncAiButtons();
+      keyInput.focus();
+    },
+  }, t("aiClearKey"));
+
+  const manualModel = h("input", {
+    id: "ai-model-manual", class: "ai-control", type: "text", value: config.aiModel,
+    placeholder: t("aiManualModelPlaceholder"), autocomplete: "off", spellcheck: "false",
+    oninput: () => store.set("aiModel", manualModel.value.trim()),
+  });
+  const modelSelect = h("select", {
+    id: "ai-model", class: "ai-control", disabled: true,
+    onchange: () => {
+      store.set("aiModel", modelSelect.value);
+      manualModel.value = modelSelect.value;
+    },
+  }, h("option", { value: config.aiModel }, config.aiModel || t("aiLoadModels")));
+  const loadModelsButton = h("button", { class: "btn ai-small", type: "button", onclick: loadModels }, t("aiLoadModels"));
+
+  async function loadModels() {
+    const key = keyInput.value.trim(), baseUrl = endpointInput.value.trim();
+    store.set("aiKey", key);
+    store.set("aiBaseUrl", baseUrl);
+    syncAiButtons();
+    if (!key) { setStatus(t("aiKeyRequired"), true); keyInput.focus(); return; }
+    if (!baseUrl) { setStatus(t("aiBaseRequired"), true); endpointInput.focus(); return; }
+    loadModelsButton.disabled = true;
+    loadModelsButton.textContent = t("aiLoadingModels");
+    setStatus("");
+    try {
+      const models = await fetchModels(key, baseUrl);
+      const selected = store.get().aiModel || models[0] || "";
+      const choices = [...models];
+      if (selected && !choices.includes(selected)) choices.unshift(selected);
+      modelSelect.replaceChildren(...choices.map(id => h("option", { value: id, selected: id === selected }, id)));
+      modelSelect.disabled = !choices.length;
+      manualModel.value = selected;
+      store.set("aiModel", selected);
+      setStatus(models.length ? t("aiModelCount", { n: models.length }) : t("aiNoModels"));
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      loadModelsButton.disabled = false;
+      loadModelsButton.textContent = t("aiLoadModels");
+    }
+  }
+
+  const styleDescription = h("p", { class: "ai-note muted" });
+  const styleSelect = h("select", {
+    id: "ai-style", class: "ai-control",
+    onchange: () => {
+      store.set("aiStyle", styleSelect.value);
+      const suffix = styleSelect.value[0].toUpperCase() + styleSelect.value.slice(1);
+      styleDescription.textContent = t(`aiStyle${suffix}Desc`);
+    },
+  }, ["concise", "detailed", "socratic"].map(style => {
+    const suffix = style[0].toUpperCase() + style.slice(1);
+    return h("option", { value: style, selected: config.aiStyle === style }, t(`aiStyle${suffix}`));
+  }));
+  styleDescription.textContent = t(`aiStyle${config.aiStyle[0].toUpperCase() + config.aiStyle.slice(1)}Desc`);
+  const customPrompt = h("textarea", {
+    id: "ai-custom", class: "ai-control", rows: "3", placeholder: t("aiCustomPromptPlaceholder"),
+    oninput: () => store.set("aiCustomPrompt", customPrompt.value),
+  });
+  customPrompt.value = config.aiCustomPrompt;
+  const endpointInput = h("input", {
+    id: "ai-endpoint", class: "ai-control", type: "url", value: config.aiBaseUrl,
+    autocomplete: "off", spellcheck: "false",
+    oninput: () => store.set("aiBaseUrl", endpointInput.value),
+  });
+
+  overlay = h("div", { class: "overlay", onclick: e => { if (e.target === overlay) close(); } },
+    h("div", { class: "sheet ai-sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "ai-settings-title" },
+      h("button", { class: "icon-btn close", type: "button", "aria-label": t("close"), onclick: close }, icon("x", 20)),
+      h("div", { class: "sheet-head" }, h("div", {},
+        h("h2", { id: "ai-settings-title" }, t("aiSettings")), h("p", { class: "muted" }, t("aiSettingsIntro")))),
+      h("div", { class: "ai-form" },
+        field("ai-key", t("aiApiKey"), h("div", { class: "ai-input-row" }, keyInput, visibilityButton, clearButton),
+          h("p", { class: "ai-note muted" }, t("aiLocalOnly"))),
+        field("ai-model", t("aiModel"), h("div", { class: "ai-input-row" }, loadModelsButton, modelSelect), status),
+        field("ai-model-manual", t("aiManualModel"), manualModel),
+        field("ai-style", t("aiStyle"), styleSelect, styleDescription),
+        field("ai-custom", t("aiCustomPrompt"), customPrompt),
+        field("ai-endpoint", t("aiBaseUrl"), endpointInput))));
+  document.addEventListener("keydown", onEsc);
+  document.body.append(overlay);
+  keyInput.focus();
+}
+
 function moduleSwitch() {
   return h("div", { class: "seg mods", role: "tablist", "aria-label": t("modules") },
     [["amino", "mod_amino"], ["genetic", "mod_genetic"]].map(([id, key]) => h("button", {
@@ -138,10 +282,10 @@ function header() {
     h("div", { class: "chips" },
       chip("flame", store.currentStreak(), t("days")), chip("bolt", store.get().xp, t("xp")),
       h("span", { class: "chip" }, `${t("level")} ${store.level()}`)),
-    h("div", { class: "tools" }, moduleSwitch(), langSwitch(), themeButton()));
+    h("div", { class: "tools" }, moduleSwitch(), langSwitch(), themeButton(), aiSettingsButton()));
 }
 
-function backHome() { view = "home"; render(); }
+function backHome() { stopTutorChat(); view = "home"; render(); }
 
 // header for the standalone tool views (codon wheel, translate & mutate)
 function toolHeader(titleKey, subtitleKey) {
@@ -149,7 +293,7 @@ function toolHeader(titleKey, subtitleKey) {
     h("div", { class: "toolbar" },
       h("button", { class: "icon-btn", "aria-label": t("back"), onclick: backHome }, icon("back", 20)),
       h("div", {}, h("b", {}, t(titleKey)), h("span", { class: "muted" }, t(subtitleKey)))),
-    h("div", { class: "tools" }, langSwitch(), themeButton()));
+    h("div", { class: "tools" }, langSwitch(), themeButton(), aiSettingsButton()));
 }
 
 // --- home ----------------------------------------------------------------------------------------------
@@ -257,6 +401,7 @@ function openCard(a) {
 
 // --- lesson ----------------------------------------------------------------------------------------------------
 function startSession(lesson) {
+  stopTutorChat();
   const questions = makeGen().buildRound(lesson, ROUND_SIZE);
   session = { lesson, queue: questions, total: questions.length, done: 0, firstTotal: 0, firstCorrect: 0, xp: 0 };
   view = "lesson";
@@ -265,6 +410,7 @@ function startSession(lesson) {
 
 function quit() {
   if (!confirm(t("quitConfirm"))) return;
+  stopTutorChat();
   session = null; ui = null; view = "home"; render();
 }
 
@@ -284,7 +430,43 @@ function recordResult(q, correct, wrongIds = new Set()) {
   }
 }
 
+function tutorSystemPrompt() {
+  const language = { en: "English", cs: "Czech", sk: "Slovak" }[getLang()] ?? "English";
+  const styleInstructions = {
+    concise: "Give short, punchy explanations in 2-3 sentences unless the student explicitly asks for more detail.",
+    detailed: "Give thorough biochemical or genomic breakdowns, connecting mechanisms and relevant details.",
+    socratic: "Guide the student's reasoning with follow-up hints and questions rather than only stating conclusions.",
+  };
+  const style = styleInstructions[store.get().aiStyle] ? store.get().aiStyle : "concise";
+  const custom = store.get().aiCustomPrompt.trim();
+  return [
+    "You are a bioinformatics tutor helping a university student prepare for Master's state examinations.",
+    `Reply entirely in ${language}. ${styleInstructions[style]}`,
+    "Use the official answer and reference explanation as ground truth and never contradict them.",
+    "Format cleanly with short paragraphs and occasional lists only when useful. Avoid filler and repeated praise.",
+    custom ? `Additional user instructions: ${custom}` : "",
+    "Give personalized feedback on the initial answer, then respond to follow-up questions using the full conversation.",
+  ].filter(Boolean).join("\n");
+}
+
+function tutorQuestionContext(q, submittedAnswer, correct) {
+  const options = q.options?.map((option, i) => `${i + 1}. ${option.label}`).join("\n");
+  const official = q.correctLabel ?? q.pairs?.map(pair => `${pair.left} → ${pair.right}`).join("\n") ?? "";
+  return [
+    `Question prompt: ${q.prompt}`,
+    `Question stimulus: ${q.big || q.kind}`,
+    `Question type/kind: ${q.type} / ${q.kind}`,
+    options ? `Multiple-choice options:\n${options}` : "",
+    `The student's exact submitted answer or match result:\n${submittedAnswer || "(no answer text)"}`,
+    `Result: ${correct ? "CORRECT" : "WRONG"}`,
+    `Official correct answer:\n${official || "See the matched pairs and reference explanation."}`,
+    `Official static explanation:\n${q.explain || "Not provided."}`,
+    "Explain why this specific answer was right or wrong. Address misconceptions shown by the submitted answer, and do not merely repeat the static explanation.",
+  ].filter(Boolean).join("\n\n");
+}
+
 function renderLesson() {
+  stopTutorChat();
   window.scrollTo(0, 0);
   const q = session.queue[0];
   const state = { selected: null, locked: false, mode: "check" };
@@ -292,27 +474,116 @@ function renderLesson() {
   const checkBtn = h("button", { class: "btn primary big", disabled: true, onclick: () => submit() }, t("check"));
   footer.append(checkBtn);
   let body, options = [], input = null;
+  let tutorController = null, tutorDisposed = false;
+  let submittedAnswer = "";
+  const matchAttempts = [];
+  cancelTutorChat = () => {
+    tutorDisposed = true;
+    tutorController?.abort();
+    tutorController = null;
+  };
 
   function showFeedback(correct) {
     state.locked = true; state.mode = "feedback";
     footer.className = "lfoot " + (correct ? "good" : "bad");
-    // The explanation is the point of the exercise, so it is always shown — right or wrong — before
-    // the user may continue. Multi-sentence texts wrap inside the footer (`.fb-text`, see style.css).
-    footer.replaceChildren(
-      h("div", { class: "fb", role: "status", "aria-live": "polite" },
-        h("div", { class: "fb-title" }, icon(correct ? "check" : "x", 22), correct ? t("correct") : t("wrong")),
-        !correct && q.correctLabel ? h("div", { class: "fb-answer" }, t("answerIs", { a: q.correctLabel })) : null,
-        q.explain
-          ? h("div", { class: "fb-explain" },
-            h("b", { class: "fb-why" }, t("why")),
-            h("span", { class: "fb-text" }, q.explain))
-          : null),
-      h("button", { class: `btn big ${correct ? "primary" : "danger"}`, onclick: advance }, t("next")));
-    const next = footer.querySelector("button");
-    if (next) next.focus();
+    // Deterministic grading and the trusted explanation always render before any optional AI content.
+    const feedback = h("div", { class: "fb", role: "status", "aria-live": "polite" },
+      h("div", { class: "fb-title" }, icon(correct ? "check" : "x", 22), correct ? t("correct") : t("wrong")),
+      !correct && q.correctLabel ? h("div", { class: "fb-answer" }, t("answerIs", { a: q.correctLabel })) : null,
+      q.explain ? h("div", { class: "fb-explain" },
+        h("b", { class: "fb-why" }, t("why")), h("span", { class: "fb-text" }, q.explain)) : null);
+    const nextButton = h("button", { class: `btn big ${correct ? "primary" : "danger"}`, type: "button", onclick: advance }, t("next"));
+    footer.replaceChildren(feedback, nextButton);
+    // the AI panel is appended after the Next button, so the first .btn of the footer stays the answer action
+    if (!store.get().aiKey) {
+      footer.append(h("button", { class: "btn ai-setup", type: "button", onclick: openAiSettings }, t("aiSetup")));
+    } else {
+      const tutor = createTutorChat(correct);
+      footer.append(tutor.element);
+      tutor.start();
+    }
+    nextButton.focus();
+  }
+
+  function createTutorChat(correct) {
+    const config = { ...store.get() };
+    const chatHistory = [
+      { role: "system", content: tutorSystemPrompt() },
+      { role: "user", content: tutorQuestionContext(q, submittedAnswer, correct) },
+    ];
+    const log = h("div", { class: "ai-chat-log", role: "log", "aria-live": "polite", "aria-relevant": "additions" });
+    const followUp = h("input", {
+      class: "ai-follow-up", type: "text", placeholder: t("aiFollowUpPlaceholder"),
+      autocomplete: "off", "aria-label": t("aiFollowUpPlaceholder"),
+      onkeydown: e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          sendFollowUp();
+        }
+      },
+    });
+    const sendButton = h("button", { class: "btn ai-send", type: "button", onclick: sendFollowUp }, t("aiSend"));
+    const element = h("section", { class: "ai-chat", "aria-label": t("aiChatTitle") },
+      h("div", { class: "ai-chat-head" }, icon("ai", 17), h("b", {}, t("aiChatTitle"))),
+      log, h("div", { class: "ai-composer" }, followUp, sendButton));
+
+    function appendMessage(role, text) {
+      const bubble = h("div", { class: `ai-message ${role}` }, text);
+      log.append(bubble);
+      log.scrollTop = log.scrollHeight;
+      return bubble;
+    }
+    function setBusy(busy) {
+      log.setAttribute("aria-busy", String(busy));
+      followUp.disabled = busy;
+      sendButton.disabled = busy || !followUp.value.trim();
+    }
+
+    async function requestTutor() {
+      tutorController?.abort();
+      const controller = new AbortController();
+      tutorController = controller;
+      const messages = chatHistory.map(message => ({ ...message }));
+      const loading = h("div", { class: "ai-loading", role: "status" },
+        h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiThinking"));
+      log.append(loading);
+      setBusy(true);
+      try {
+        const content = await sendChat({
+          apiKey: config.aiKey, baseUrl: config.aiBaseUrl, model: config.aiModel, messages, signal: controller.signal,
+        });
+        if (tutorDisposed || controller.signal.aborted) return;
+        chatHistory.push({ role: "assistant", content });
+        appendMessage("assistant", content);
+      } catch (error) {
+        if (tutorDisposed || error?.name === "AbortError") return;
+        const bubble = appendMessage("error", error.message);
+        bubble.append(h("button", { class: "link ai-error-settings", type: "button", onclick: openAiSettings }, t("aiOpenSettings")));
+      } finally {
+        loading.remove();
+        if (tutorController === controller) {
+          tutorController = null;
+          if (!tutorDisposed) setBusy(false);
+        }
+      }
+    }
+
+    function sendFollowUp() {
+      const text = followUp.value.trim();
+      if (!text || tutorController || tutorDisposed) return;
+      chatHistory.push({ role: "user", content: text });
+      appendMessage("user", text);
+      followUp.value = "";
+      requestTutor();
+    }
+    followUp.addEventListener("input", () => { sendButton.disabled = !followUp.value.trim() || Boolean(tutorController); });
+    setBusy(false);
+    return { element, start: requestTutor };
   }
 
   function advance() {
+    stopTutorChat();
     session.queue.shift();
     if (q.__correct) session.done += 1;
     else session.queue.push({ ...q, retry: true, __correct: undefined });
@@ -325,6 +596,7 @@ function renderLesson() {
     let correct;
     if (q.type === "choice") {
       correct = q.isCorrect(state.selected);
+      submittedAnswer = q.options.find(option => option.id === state.selected)?.label ?? state.selected ?? "";
       options.forEach(b => {
         if (b.dataset.id === state.selected) b.classList.add(correct ? "good" : "bad");
         else if (!correct && q.isCorrect(b.dataset.id)) b.classList.add("good");
@@ -332,6 +604,7 @@ function renderLesson() {
       });
     } else {
       correct = q.isCorrect(input.value);
+      submittedAnswer = input.value;
       input.classList.add(correct ? "good" : "bad");
       input.disabled = true;
     }
@@ -392,15 +665,18 @@ function renderLesson() {
       }
       if (!left) return;
       if (left.id === pair.id) {
+        matchAttempts.push(`${left.left} → ${pair.right} (correct)`);
         matched.add(pair.id);
         [...lefts, ...rbtn].filter(b => b.dataset.id === pair.id).forEach(b => { b.classList.remove("sel"); b.classList.add("good"); b.disabled = true; });
         left = null;
         if (matched.size === q.pairs.length) {
+          submittedAnswer = matchAttempts.join("\n");
           q.__correct = wrong.size === 0;
           recordResult(q, q.__correct, wrong);
           showFeedback(q.__correct);
         }
       } else {
+        matchAttempts.push(`${left.left} → ${pair.right} (incorrect match)`);
         wrong.add(left.id);
         el.classList.add("bad");
         setTimeout(() => el.classList.remove("bad"), 450);
@@ -768,6 +1044,8 @@ function render() {
 }
 
 function onKey(e) {
+  // an open dialog owns the keyboard, and a handler that already acted (the AI chat composer) stops here
+  if (document.querySelector(".overlay") || e.defaultPrevented) return;
   if (view === "wheel" || view === "translate") { if (e.key === "Escape") backHome(); return; }
   if (view === "sprint") {
     if (e.key === "Escape") backHome();
@@ -775,6 +1053,7 @@ function onKey(e) {
     return;
   }
   if (view !== "lesson" || !ui || e.metaKey || e.ctrlKey) return;
+  // Enter must also work while the answer input has the focus (typed amino acid names are submitted this way)
   if (e.key === "Enter") { e.preventDefault(); ui.enter(); }
   else if (/^[1-9]$/.test(e.key) && e.target.tagName !== "INPUT") ui.digit(Number(e.key));
 }
