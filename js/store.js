@@ -22,6 +22,7 @@ const fresh = () => ({
   aiKey: "",
   aiBaseUrl: DEFAULT_AI_BASE_URL,
   aiModel: "",
+  aiReasoningEffort: "",    // "" = leave it to the model, otherwise "low" | "medium" | "high"
   aiStyle: "concise",       // "concise" | "detailed" | "socratic"
   aiCustomPrompt: "",
   aiAdaptiveQueue: false,   // opt-in: turn follow-up chats into tailored practice questions
@@ -53,6 +54,9 @@ export function load() {
   if (!state.srs || typeof state.srs !== "object" || Array.isArray(state.srs)) state.srs = {};
   if (state.srsTopics !== null && !Array.isArray(state.srsTopics)) state.srsTopics = null;
   if (!Array.isArray(state.mutedQuestions)) state.mutedQuestions = [];
+  // a save written before the reasoning-effort setting existed has nothing here; only a string is kept,
+  // because js/ai.js drops any value that is not one of the levels it sends
+  if (typeof state.aiReasoningEffort !== "string") state.aiReasoningEffort = "";
   // the default AI endpoint moved: follow the move, but keep an address the learner typed themselves
   const baseUrl = typeof state.aiBaseUrl === "string" ? normaliseBaseUrl(state.aiBaseUrl) : "";
   if (!baseUrl || LEGACY_AI_BASE_URLS.some(legacy => normaliseBaseUrl(legacy) === baseUrl)) {
@@ -80,6 +84,7 @@ export function reset() {
     aiKey: state.aiKey,
     aiBaseUrl: state.aiBaseUrl,
     aiModel: state.aiModel,
+    aiReasoningEffort: state.aiReasoningEffort,
     aiStyle: state.aiStyle,
     aiCustomPrompt: state.aiCustomPrompt,
     aiAdaptiveQueue: Boolean(state.aiAdaptiveQueue),

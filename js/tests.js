@@ -3,16 +3,16 @@
 import {
   AMINO_UNITS, GENETIC_UNITS, CODONS, GENETIC_CODE, PROPERTY_IDS, STOP_CODONS, START_CODON,
   aaOfCodon, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics, translate,
-} from "./questions.js?v=20261206m";
-import { setLang, LANGS, t } from "./i18n.js?v=20261206m";
-import { parseTailoredQuestions } from "./ai.js?v=20261206m";
-import { createSprint } from "./sprint.js?v=20261206m";
-import { renderMarkdown } from "./app.js?v=20261206m";
-import * as store from "./store.js?v=20261206m";
+} from "./questions.js?v=20261206o";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206o";
+import { completionBody, parseTailoredQuestions, REASONING_EFFORTS } from "./ai.js?v=20261206o";
+import { createSprint } from "./sprint.js?v=20261206o";
+import { renderMarkdown, TOOL_GUIDES, toolTutorSystemPrompt, translateTutorContext, wheelTutorContext } from "./app.js?v=20261206o";
+import * as store from "./store.js?v=20261206o";
 import {
   analyze, createAlignment, deleteColumn, insertColumn, mutatedSequence, sanitizeSequence,
   substituteColumn, windowSlice,
-} from "./translator.js?v=20261206m";
+} from "./translator.js?v=20261206o";
 
 const aas = await (await fetch("data/amino_acids.json")).json();
 const out = document.getElementById("out");
@@ -471,6 +471,10 @@ for (const lesson of geneticLessons) {
     localStorage.setItem(KEY, JSON.stringify({ xp: 5, activeModule: "nonsense" }));
     store.load();
     check(store.get().xp === 5 && store.get().sprint.best === null && store.getModule() === "amino", "old or odd saved data is completed");
+  check(store.get().aiReasoningEffort === "", "an old save gets the model-default reasoning effort");
+  localStorage.setItem(KEY, JSON.stringify({ aiReasoningEffort: 7 }));
+  store.load();
+  check(store.get().aiReasoningEffort === "", "a damaged reasoning effort falls back to the model default");
     localStorage.setItem(KEY, "not json");
     let threw = false;
     try { store.load(); } catch (e) { threw = true; }
@@ -480,6 +484,7 @@ for (const lesson of geneticLessons) {
     store.reset();
     check(store.get().aiAdaptiveQueue === false && store.aiQuestions().length === 0,
       "tailored practice must be opt-in and start with an empty queue");
+    check(store.get().aiReasoningEffort === "", "the reasoning effort starts on the model default");
     const sample = n => ({
       prompt: `Question ${n}?`, big: null, options: ["a", "b", "c", "d"], correctIndex: 1,
       explain: "Because option b is the only correct one.", topicTag: "wobble",
@@ -502,10 +507,11 @@ for (const lesson of geneticLessons) {
       "the newest questions are kept and the oldest are dropped");
     store.clearAiQueue();
     check(store.aiQuestions().length === 0, "the whole queue can be cleared");
-    store.set("aiKey", "key"); store.set("aiAdaptiveQueue", true);
+    store.set("aiKey", "key"); store.set("aiAdaptiveQueue", true); store.set("aiReasoningEffort", "high");
     store.enqueueAiQuestions([sample(1)]);
     store.reset();
-    check(store.get().aiKey === "key" && store.get().aiAdaptiveQueue === true && store.aiQuestions().length === 0,
+    check(store.get().aiKey === "key" && store.get().aiAdaptiveQueue === true
+      && store.get().aiReasoningEffort === "high" && store.aiQuestions().length === 0,
       "reset clears the queue but keeps the AI settings and the opt-in choice");
   } finally {
     Date.now = realNow;
@@ -538,6 +544,27 @@ for (const lesson of geneticLessons) {
     let failed = false;
     try { parseTailoredQuestions(text); } catch (e) { failed = true; }
     check(failed, `an unusable AI reply must be rejected: ${text.slice(0, 40)}`);
+  }
+}
+
+// --- reasoning effort in the request body (js/ai.js) ----------------------------------------------
+// The field must be absent unless the learner picked a level: an unsupported model would reject the
+// whole request otherwise.
+{
+  const messages = [{ role: "user", content: "Why is AUG the start codon?" }];
+  check(REASONING_EFFORTS.join(",") === "low,medium,high",
+    `only the levels every reasoning model accepts are offered, got ${REASONING_EFFORTS.join(",")}`);
+  const plain = completionBody(" llama ", messages, "");
+  check(plain.model === "llama" && !("reasoning_effort" in plain),
+    "the model default sends no reasoning_effort and still trims the model id");
+  check(!("reasoning_effort" in completionBody("m", messages, "ultra")),
+    "a level the client does not offer is never sent");
+  check(!("reasoning_effort" in completionBody("m", messages, undefined)),
+    "a missing setting sends no reasoning_effort");
+  for (const level of REASONING_EFFORTS) {
+    const body = completionBody("m", messages, level);
+    check(body.reasoning_effort === level && body.messages === messages,
+      `the chosen reasoning effort is sent with the conversation: ${level}`);
   }
 }
 
@@ -722,6 +749,60 @@ for (const lesson of geneticLessons) {
   check(md("<script>alert(1)</script>").includes("&lt;script&gt;"), "HTML in the answer is escaped, not dropped");
   check(md("**`<b>`**").includes("&lt;b&gt;"), "HTML inside inline code is escaped too");
   check(md("**a** <img src=x onerror=alert(1)>").includes("&lt;img"), "an image tag with onerror is escaped");
+}
+
+// --- the tutor's live context in the interactive tools (js/app.js) ------------------------------
+// The wheel and the alignment change with every click, so the snapshot is rebuilt for every message.
+{
+  setLang("en");
+
+  // the codon wheel: which codon is on screen, and what the learner can click
+  const wheelCtx = wheelTutorContext({ bases: ["A", "U", "G"], aa: null });
+  check(wheelCtx.includes("AUG") && wheelCtx.includes(t("wheel_start")),
+    "the wheel context names the codon on screen (AUG, the start codon)");
+  check(/1\. A\b.*2\. U\b.*3\. G\b/.test(wheelCtx), "the wheel context lists the three ring positions");
+  check(wheelCtx.includes("No amino acid is picked"), "an empty amino-acid list is reported as such");
+  const leuCtx = wheelTutorContext({ bases: ["C", "U", "G"], aa: "L" });
+  check(leuCtx.includes("CUG") && leuCtx.includes(`its ${codonsOf("L").length} codons`) && leuCtx.includes(codonsOf("L").join(", ")),
+    "a picked amino acid brings its whole codon list into the context");
+  check(wheelTutorContext({ bases: ["U", "A", "A"], aa: null }).includes(t("aa_stop")),
+    "a stop codon is named as a stop");
+
+  // translate & mutate: with nothing loaded the tutor is told what the loader offers
+  const idle = translateTutorContext({ status: "idle", busy: false, attempted: false, loadError: null });
+  check(idle.includes("No sequence") && idle.includes("TP53"), "an empty tool describes the loader to the tutor");
+
+  const wild = "AUGGCUAAAUGGUAA";
+  const base = {
+    status: "ready", busy: false, attempted: true, source: "paste", symbol: null, transcriptId: null,
+    wild, columns: createAlignment(wild), frame: 0, orfStart: 0, windowStart: 0, windowLength: 150,
+    history: [], loadError: null,
+  };
+  const untouched = translateTutorContext(base);
+  const protein = translate(wild).protein;
+  check(untouched.includes("AUG GCU AAA UGG UAA"), "the context shows the codon-grouped window as it is drawn");
+  check(untouched.includes(`wild type ${protein.length} aa`), "the context reports the wild-type peptide length");
+  check(untouched.includes(t("tr_c_wild")), "an untouched sequence is reported as wild type");
+  check(untouched.includes("click any nucleotide"), "the tutor is told what the learner can do in the tool");
+
+  // the same chat one click later: the mutation and its consequence must reach the model
+  const mutated = translateTutorContext({ ...base, columns: substituteColumn(base.columns, 7, "G") });
+  check(mutated.includes("A -> G at nucleotide 8"), "the edit is described with its exact position");
+  check(mutated.includes(t("tr_c_missense")), "the consequence shown in the banner reaches the tutor");
+  check(mutated !== untouched, "a mutation between two messages changes what the tutor is told");
+  check(translateTutorContext({ ...base, columns: deleteColumn(base.columns, 7) }).includes(t("tr_c_frameshift")),
+    "a deleted base is reported as the frameshift it is");
+
+  // the system prompt carries the guide and the fresh snapshot, and is rebuilt on every request
+  const prompt = toolTutorSystemPrompt("tool_wheel", TOOL_GUIDES.tool_wheel, wheelCtx);
+  check(prompt.includes(TOOL_GUIDES.tool_wheel), "the tool chat explains to the tutor what the learner can do");
+  check(prompt.trimEnd().endsWith(wheelCtx), "the live snapshot is the last thing the tutor reads");
+  check(toolTutorSystemPrompt("tool_wheel", TOOL_GUIDES.tool_wheel, leuCtx).includes(leuCtx),
+    "the next message carries the screen as it is then, not the one the chat started with");
+  setLang("cs");
+  check(toolTutorSystemPrompt("tool_wheel", TOOL_GUIDES.tool_wheel, wheelCtx).includes("Czech"),
+    "the tutor answers in the language of the UI");
+  setLang("en");
 }
 
 const summary = `${failures.length ? "FAIL" : "PASS"}: ${checks} checks, ${kinds.size} question kinds (${[...kinds].sort().join(", ")})`;

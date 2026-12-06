@@ -1,19 +1,19 @@
 // ?v= on every local module import is a cache-busting tag shared by index.html and all js/*.js files:
 // the browser must never mix a new entry file with a stale cached module. Bump it everywhere at once.
-import * as store from "./store.js?v=20261206m";
-import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206m";
-import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206m";
+import * as store from "./store.js?v=20261206o";
+import { fetchModels, generateTailoredQuestions, sendChat, REASONING_EFFORTS } from "./ai.js?v=20261206o";
+import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206o";
 import {
   AMINO_UNITS, GENETIC_UNITS, BASES, CHEM, CODONS, GENETIC_CODE, START_CODON,
   aiQueueQuestion, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics,
   prettyFormula, topicSrsPrefix,
-} from "./questions.js?v=20261206m";
-import { drawStructure } from "./structure.js?v=20261206m";
-import { createSprint } from "./sprint.js?v=20261206m";
+} from "./questions.js?v=20261206o";
+import { drawStructure } from "./structure.js?v=20261206o";
+import { createSprint } from "./sprint.js?v=20261206o";
 import {
   DEFAULT_WINDOW, WINDOW_SIZES, RNA_BASES as TR_BASES, analyze, createAlignment, defaultWindowStart,
   deleteColumn, editCount, fetchGeneSequence, insertColumn, sanitizeSequence, substituteColumn, windowSlice,
-} from "./translator.js?v=20261206m";
+} from "./translator.js?v=20261206o";
 
 const app = document.getElementById("app");
 const XP_CORRECT = 10;
@@ -27,7 +27,7 @@ let byOne = {};             // one-letter code -> amino acid record (filled by i
 let view = "home";          // home | lesson | result | wheel | translate | sprint
 let session = null;
 let ui = null;              // handlers of the question on screen (used by the keyboard)
-let cancelTutorChat = null; // aborts and detaches the active question's AI request
+let cancelTutorChat = null; // aborts the AI request in flight (the lesson's, or a tool's)
 
 // --- tiny DOM helper -------------------------------------------------------------------------------
 function h(tag, attrs = {}, ...kids) {
@@ -241,7 +241,8 @@ function chip(iconName, value, text) {
 function langSwitch() {
   return h("div", { class: "seg", role: "group", "aria-label": "Language" },
     LANGS.map(l => h("button", {
-      class: l === getLang() ? "on" : "", onclick: () => { setLang(l); store.set("lang", l); render(); },
+      // a chat remembers the language it was opened in, so a language switch rebuilds the tool panels
+      class: l === getLang() ? "on" : "", onclick: () => { setLang(l); store.set("lang", l); resetToolChats(); render(); },
     }, l === "cs" ? "CZ" : l.toUpperCase())));
 }
 
@@ -257,6 +258,13 @@ function syncAiButtons() {
     button.classList.toggle("configured", Boolean(store.get().aiKey)));
 }
 
+// A tutor chat has its own reasoning-effort control. When the settings sheet changes the same setting,
+// every chat that is still on screen follows it, so no select can show a level that is not being sent.
+function syncReasoningSelects() {
+  const effort = store.get().aiReasoningEffort;
+  document.querySelectorAll("select.ai-reasoning").forEach(select => { select.value = effort; });
+}
+
 function aiSettingsButton() {
   return h("button", {
     class: `icon-btn ai-settings-btn${store.get().aiKey ? " configured" : ""}`,
@@ -264,7 +272,17 @@ function aiSettingsButton() {
   }, icon("ai", 20), h("i", { class: "ai-dot", "aria-hidden": "true" }));
 }
 
-function openAiSettings() {
+// The reasoning-effort control appears twice — in the settings sheet and again in the tutor chat, where it
+// can be changed mid-conversation — so both build their options, labels and descriptions from one list.
+const effortSuffix = value => (value ? value[0].toUpperCase() + value.slice(1) : "Default");
+const effortLabel = value => t(`aiReasoning${effortSuffix(value)}`);
+const effortDescKey = value => `aiReasoning${effortSuffix(value)}Desc`;
+const effortOptions = selected => ["", ...REASONING_EFFORTS].map(value =>
+  h("option", { value, selected: value === selected }, effortLabel(value)));
+
+// `afterClose` lets a caller react to the sheet closing: the tool pages show the tutor chat only once a
+// key exists, so they re-render themselves and let the panel appear.
+function openAiSettings(afterClose = null) {
   const previousFocus = document.activeElement;
   const config = { ...store.get() };
   let overlay;
@@ -272,6 +290,7 @@ function openAiSettings() {
     overlay.remove();
     document.removeEventListener("keydown", onEsc);
     if (previousFocus?.isConnected) previousFocus.focus();
+    if (afterClose) afterClose();
   };
   const onEsc = e => { if (e.key === "Escape") { e.preventDefault(); close(); } };
   const field = (id, label, control, note) => h("div", { class: "ai-field" },
@@ -360,6 +379,16 @@ function openAiSettings() {
     return h("option", { value: style, selected: config.aiStyle === style }, t(`aiStyle${suffix}`));
   }));
   styleDescription.textContent = t(`aiStyle${config.aiStyle[0].toUpperCase() + config.aiStyle.slice(1)}Desc`);
+  const reasoningDescription = h("p", { class: "ai-note muted" });
+  const reasoningSelect = h("select", {
+    id: "ai-reasoning", class: "ai-control",
+    onchange: () => {
+      store.set("aiReasoningEffort", reasoningSelect.value);
+      reasoningDescription.textContent = t(effortDescKey(reasoningSelect.value));
+      syncReasoningSelects();
+    },
+  }, effortOptions(config.aiReasoningEffort));
+  reasoningDescription.textContent = t(effortDescKey(config.aiReasoningEffort));
   const customPrompt = h("textarea", {
     id: "ai-custom", class: "ai-control", rows: "3", placeholder: t("aiCustomPromptPlaceholder"),
     oninput: () => store.set("aiCustomPrompt", customPrompt.value),
@@ -395,6 +424,9 @@ function openAiSettings() {
           h("p", { class: "ai-note muted" }, t("aiLocalOnly"))),
         field("ai-model", t("aiModel"), h("div", { class: "ai-input-row" }, loadModelsButton, modelSelect), status),
         field("ai-model-manual", t("aiManualModel"), manualModel),
+        field("ai-reasoning", t("aiReasoningEffort"), reasoningSelect,
+          h("div", { class: "ai-notes" }, reasoningDescription,
+            h("p", { class: "ai-note muted" }, t("aiReasoningHint")))),
         field("ai-style", t("aiStyle"), styleSelect, styleDescription),
         field("ai-custom", t("aiCustomPrompt"), customPrompt),
         h("div", { class: "ai-field" },
@@ -724,23 +756,69 @@ function recordResult(q, correct, wrongIds = new Set()) {
   }
 }
 
+// --- tutor prompts ---------------------------------------------------------------------------------
+// The lesson chat and the chats inside the interactive tools share the language, the style and the
+// custom instructions; what changes is the material the tutor is allowed to rely on. Every prompt is
+// rebuilt for each request, so a setting changed mid-conversation applies to the next answer.
+const TUTOR_LANGUAGES = { en: "English", cs: "Czech", sk: "Slovak" };
+const TUTOR_STYLES = {
+  concise: "Give short, punchy explanations in 2-3 sentences unless the student explicitly asks for more detail.",
+  detailed: "Give thorough biochemical or genomic breakdowns, connecting mechanisms and relevant details.",
+  socratic: "Guide the student's reasoning with follow-up hints and questions rather than only stating conclusions.",
+};
+const tutorLanguage = () => TUTOR_LANGUAGES[getLang()] ?? TUTOR_LANGUAGES.en;
+const tutorStyle = () => TUTOR_STYLES[store.get().aiStyle] ?? TUTOR_STYLES.concise;
+const tutorCustom = () => {
+  const custom = String(store.get().aiCustomPrompt ?? "").trim();
+  return custom ? `Additional user instructions: ${custom}` : "";
+};
+
 function tutorSystemPrompt() {
-  const language = { en: "English", cs: "Czech", sk: "Slovak" }[getLang()] ?? "English";
-  const styleInstructions = {
-    concise: "Give short, punchy explanations in 2-3 sentences unless the student explicitly asks for more detail.",
-    detailed: "Give thorough biochemical or genomic breakdowns, connecting mechanisms and relevant details.",
-    socratic: "Guide the student's reasoning with follow-up hints and questions rather than only stating conclusions.",
-  };
-  const style = styleInstructions[store.get().aiStyle] ? store.get().aiStyle : "concise";
-  const custom = store.get().aiCustomPrompt.trim();
   return [
     "You are a bioinformatics tutor helping a university student prepare for Master's state examinations.",
-    `Reply entirely in ${language}. ${styleInstructions[style]}`,
+    `Reply entirely in ${tutorLanguage()}. ${tutorStyle()}`,
     "Use the official answer and reference explanation as ground truth and never contradict them.",
     "Format cleanly with short paragraphs and occasional lists only when useful. Avoid filler and repeated praise.",
-    custom ? `Additional user instructions: ${custom}` : "",
+    tutorCustom(),
     "Give personalized feedback on the initial answer, then respond to follow-up questions using the full conversation.",
   ].filter(Boolean).join("\n");
+}
+
+// What the learner can do in each interactive tool, so the tutor can take a lost student by the hand.
+// The guides are English because they are instructions to the model; the answer follows the UI language.
+export const TOOL_GUIDES = {
+  tool_wheel: [
+    "The screen is the codon wheel: three concentric rings of bases (U, C, A, G) with a readout in the middle.",
+    "Clicking a base in a ring sets that position of the codon; the buttons under the wheel list the 20 amino acids, and clicking one shows every codon of that amino acid, which can be clicked to load it into the rings.",
+    "The learner is building intuition for the code here, so explain its patterns: which position varies, how many codons an amino acid has, why several codons can share one amino acid.",
+  ].join(" "),
+  tool_translate: [
+    "The screen is the Translate & mutate tool: a real human mRNA loaded from Ensembl by gene symbol (or a FASTA the learner pasted or uploaded), drawn as a wild-type reference track stacked above a mutated track with one column per base.",
+    "Clicking any nucleotide opens a menu that substitutes that base, inserts a base before or after it, or deletes it; the +1/+2/+3 pills change the reading frame, the arrow buttons and the length selector move the visible window, Undo steps back one edit and Reset to wild type removes every edit.",
+    "A banner above the grid names the consequence (wild type, silent, missense, nonsense with the codon number, frameshift, in-frame indel) and the two peptide strips show where the chains part company.",
+  ].join(" "),
+};
+
+/**
+ * The system prompt of a tool chat: the tutor's rules and what the student can do in the tool, then the
+ * live snapshot of the screen. The snapshot is appended again on every request (see createTutorChat).
+ * Exported so js/tests.js can check that a changed screen really reaches the model.
+ */
+export function toolTutorSystemPrompt(toolKey, guide, context) {
+  return [
+    "You are a bioinformatics tutor sitting next to a university student who is preparing for Master's state examinations and is working in an interactive tool right now.",
+    `Reply entirely in ${tutorLanguage()}. ${tutorStyle()}`,
+    `The student is using the "${t(toolKey)}" tool. ${guide}`,
+    "Below is a live snapshot of the student's screen. It is rebuilt for every message, so it always describes what is on screen at this moment: when it differs from what you saw before, answer from the new state and say briefly what changed.",
+    "Ground every explanation in that snapshot: name the codon, base, position, codon number and consequence that are actually on screen instead of talking in general terms.",
+    "If the student seems lost or asks how to use the tool, describe their state in one short sentence and then give the single next click that helps.",
+    "Never invent a base, position or number that the snapshot does not contain; if something is not visible, say so and tell the student how to reach it.",
+    "Format cleanly with short paragraphs and occasional lists only when useful. Avoid filler and repeated praise.",
+    tutorCustom(),
+    "",
+    "--- Live snapshot of the student's screen (rebuilt with every message) ---",
+    context,
+  ].join("\n");
 }
 
 function tutorQuestionContext(q, submittedAnswer, correct) {
@@ -759,6 +837,215 @@ function tutorQuestionContext(q, submittedAnswer, correct) {
   ].filter(Boolean).join("\n\n");
 }
 
+// --- the tutor chat panel --------------------------------------------------------------------------
+/**
+ * One tutor chat. `system` is called before *every* request, so the caller can hand in a fresh snapshot
+ * of what the learner sees: inside the interactive tools the screen changes between two messages, and
+ * the tutor has to answer from the state that is on screen now, not from the one it saw first.
+ *
+ * @param {object} options
+ * @param {() => string} options.system      the whole system prompt, rebuilt for every request
+ * @param {() => string} [options.opening]   a first learner message, sent (not shown) when the chat starts
+ * @param {boolean} [options.practice]       turn a follow-up question into tailored practice (lessons only)
+ * @param {string} [options.titleKey]        heading of the panel
+ * @param {string} [options.placeholderKey]  placeholder and label of the composer
+ * @returns {{ element: HTMLElement, start: () => void, cancel: () => void, dispose: () => void }}
+ */
+function createTutorChat({
+  system, opening = null, practice = false, titleKey = "aiChatTitle", placeholderKey = "aiFollowUpPlaceholder",
+}) {
+  const config = { ...store.get() };
+  const history = [];         // learner and tutor messages only; the system prompt is rebuilt per request
+  let controller = null;      // the reply request in flight
+  let queueController = null; // the tailored-practice request in flight
+  let disposed = false;
+
+  const log = h("div", { class: "ai-chat-log", role: "log", "aria-live": "polite", "aria-relevant": "additions" });
+  const followUp = h("input", {
+    class: "ai-follow-up", type: "text", placeholder: t(placeholderKey),
+    autocomplete: "off", "aria-label": t(placeholderKey),
+    onkeydown: e => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        sendFollowUp();
+      }
+    },
+  });
+  const sendButton = h("button", { class: "btn ai-send", type: "button", onclick: sendFollowUp }, t("aiSend"));
+  // The effort can be changed in the middle of a conversation: every request reads the saved value,
+  // so the next answer is the first one to use the new level.
+  const reasoningSelect = h("select", {
+    class: "ai-reasoning", "aria-label": t("aiReasoningEffort"), title: t("aiReasoningEffort"),
+    onchange: () => store.set("aiReasoningEffort", reasoningSelect.value),
+  }, effortOptions(config.aiReasoningEffort));
+  const element = h("section", { class: "ai-chat", "aria-label": t(titleKey) },
+    h("div", { class: "ai-chat-head" }, icon("ai", 17), h("b", {}, t(titleKey)),
+      h("label", { class: "ai-reasoning-field" }, h("span", {}, t("aiReasoningChat")), reasoningSelect)),
+    log, h("div", { class: "ai-composer" }, followUp, sendButton));
+
+  // The tutor answers in Markdown: it is rendered as HTML for the assistant, while everything the
+  // learner types (and every error message) stays plain, escaped text.
+  function appendMessage(role, text) {
+    const bubble = h("div", { class: `ai-message ${role}` });
+    if (role === "assistant") bubble.innerHTML = renderMarkdown(text);
+    else bubble.textContent = text;
+    log.append(bubble);
+    log.scrollTop = log.scrollHeight;
+    return bubble;
+  }
+  function setBusy(busy) {
+    log.setAttribute("aria-busy", String(busy));
+    followUp.disabled = busy;
+    sendButton.disabled = busy || !followUp.value.trim();
+  }
+
+  async function requestTutor(followUpRequest = false) {
+    if (disposed) return;
+    controller?.abort();
+    const request = new AbortController();
+    controller = request;
+    // rebuilt now: in a tool the learner may have clicked something since the previous answer
+    const messages = [{ role: "system", content: system() }, ...history.map(message => ({ ...message }))];
+    const loading = h("div", { class: "ai-loading", role: "status" },
+      h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiThinking"));
+    log.append(loading);
+    setBusy(true);
+    try {
+      const content = await sendChat({
+        apiKey: config.aiKey, baseUrl: config.aiBaseUrl, model: config.aiModel,
+        reasoningEffort: store.get().aiReasoningEffort, messages, signal: request.signal,
+      });
+      if (disposed || request.signal.aborted) return;
+      history.push({ role: "assistant", content });
+      appendMessage("assistant", content);
+      if (followUpRequest) maybeGeneratePractice();
+    } catch (error) {
+      if (disposed || error?.name === "AbortError") return;
+      const bubble = appendMessage("error", error.message);
+      bubble.append(h("button", { class: "link ai-error-settings", type: "button", onclick: openAiSettings }, t("aiOpenSettings")));
+    } finally {
+      loading.remove();
+      if (controller === request) controller = null;
+      // a chat that was only cancelled (the learner left the tool) stays usable when they come back
+      if (!disposed) setBusy(Boolean(controller));
+    }
+  }
+
+  // Opt-in and only on an explicit follow-up: the concept the student just asked about becomes a
+  // question in their own practice queue. Failure is silent apart from a short note — the tutor
+  // answer above it must never be affected.
+  async function maybeGeneratePractice() {
+    const settings = store.get();
+    if (disposed || !practice || !settings.aiAdaptiveQueue || !settings.aiKey || !settings.aiModel) return;
+    queueController?.abort();
+    const request = new AbortController();
+    queueController = request;
+    const note = h("div", { class: "ai-queue-note", role: "status", "aria-live": "polite" },
+      h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiQueueGenerating"));
+    log.append(note);
+    log.scrollTop = log.scrollHeight;
+    try {
+      const questions = await generateTailoredQuestions({
+        apiKey: settings.aiKey, baseUrl: settings.aiBaseUrl, model: settings.aiModel,
+        reasoningEffort: settings.aiReasoningEffort,
+        lang: getLang(), chatHistory: history, signal: request.signal,
+      });
+      if (disposed || request.signal.aborted) return;
+      const added = store.enqueueAiQuestions(questions);
+      note.replaceChildren(h("span", {}, t("aiQueueAdded", { n: added })),
+        h("span", { class: "muted" }, ` ${t("aiQueueOpen")}`));
+    } catch (error) {
+      if (disposed || error?.name === "AbortError") return;
+      note.textContent = t("aiQueueFailed");
+      note.classList.add("error");
+    } finally {
+      if (queueController === request) queueController = null;
+    }
+  }
+
+  function sendFollowUp() {
+    const text = followUp.value.trim();
+    if (!text || controller || disposed) return;
+    history.push({ role: "user", content: text });
+    appendMessage("user", text);
+    followUp.value = "";
+    requestTutor(true);
+  }
+  followUp.addEventListener("input", () => { sendButton.disabled = !followUp.value.trim() || Boolean(controller); });
+  setBusy(false);
+
+  return {
+    element,
+    /** Sends the hidden opening message (if any) and asks the tutor for its first answer. */
+    start() {
+      if (disposed) return;
+      const text = opening?.();
+      if (text) history.push({ role: "user", content: text });
+      requestTutor(false);
+    },
+    /** Aborts a request in flight; the conversation survives, so a tool can show the panel again. */
+    cancel() {
+      controller?.abort();
+      controller = null;
+      queueController?.abort();
+      queueController = null;
+    },
+    /** Aborts everything and freezes the panel: the view it belonged to is gone for good. */
+    dispose() {
+      disposed = true;
+      controller?.abort();
+      controller = null;
+      queueController?.abort();
+      queueController = null;
+    },
+  };
+}
+
+// --- the tutor chat under an interactive tool -------------------------------------------------------
+// The panel is built once per tool and re-attached on every re-render: the tools redraw their whole page
+// when a sequence is loaded or the language changes, and the conversation must not vanish underneath it.
+const toolChats = new Map();
+
+function resetToolChats() {
+  for (const chat of toolChats.values()) chat.dispose();
+  toolChats.clear();
+}
+
+/**
+ * The tutor of one interactive tool, appended under it. Without an API key the same place offers the
+ * button that opens the settings, and the panel appears as soon as a key is entered.
+ */
+function toolTutor(toolKey) {
+  if (!store.get().aiKey) {
+    return h("section", { class: "block tutor-block" },
+      h("p", { class: "tutor-intro muted" }, t("aiToolIntro")),
+      h("button", {
+        class: "btn ai-setup", type: "button",
+        onclick: () => openAiSettings(() => { if (store.get().aiKey) render(); }),
+      }, t("aiSetup")));
+  }
+  const cached = toolChats.get(toolKey);
+  if (cached) {
+    cancelTutorChat = cached.cancel;   // a request in flight must still die when the tool is left
+    return cached.element;
+  }
+  // the context function reads the live module state, so the snapshot is current for every message
+  const context = toolKey === "tool_wheel" ? wheelTutorContext : translateTutorContext;
+  const chat = createTutorChat({
+    titleKey: "aiToolTitle",
+    placeholderKey: toolKey === "tool_wheel" ? "aiWheelAsk" : "aiTranslateAsk",
+    system: () => toolTutorSystemPrompt(toolKey, TOOL_GUIDES[toolKey], context()),
+  });
+  const element = h("section", { class: "block tutor-block" },
+    h("p", { class: "tutor-intro muted" }, t("aiToolIntro")),
+    chat.element);
+  toolChats.set(toolKey, { element, cancel: chat.cancel, dispose: chat.dispose });
+  cancelTutorChat = chat.cancel;
+  return element;
+}
+
+
 function renderLesson() {
   stopTutorChat();
   window.scrollTo(0, 0);
@@ -769,17 +1056,8 @@ function renderLesson() {
   const checkBtn = h("button", { class: "btn primary big", disabled: true, onclick: () => submit() }, t("check"));
   footer.append(checkBtn);
   let body, options = [], input = null;
-  let tutorController = null, tutorDisposed = false;
   let submittedAnswer = "";
   const matchAttempts = [];
-  let queueController = null;
-  cancelTutorChat = () => {
-    tutorDisposed = true;
-    tutorController?.abort();
-    tutorController = null;
-    queueController?.abort();
-    queueController = null;
-  };
 
   // The 4 Anki buttons: each shows the interval the scheduler would set, so the choice is informed.
   function ankiRatings(correct) {
@@ -853,7 +1131,14 @@ function renderLesson() {
     if (!store.get().aiKey) {
       footer.append(h("button", { class: "btn ai-setup", type: "button", onclick: openAiSettings }, t("aiSetup")));
     } else {
-      const tutor = createTutorChat(correct);
+      // A question does not change while it is on screen, so the lesson chat keeps one static context
+      // message; the tools rebuild theirs for every message (see toolTutor).
+      const tutor = createTutorChat({
+        system: tutorSystemPrompt,
+        opening: () => tutorQuestionContext(q, submittedAnswer, correct),
+        practice: true,
+      });
+      cancelTutorChat = tutor.dispose;
       footer.append(tutor.element);
       tutor.start();
     }
@@ -862,119 +1147,6 @@ function renderLesson() {
       ? ratings.querySelector(".suggested") ?? ratings.querySelector(".rating.good") ?? ratings.firstChild
       : nextButton;
     focusTarget.focus();
-  }
-
-  function createTutorChat(correct) {
-    const config = { ...store.get() };
-    const chatHistory = [
-      { role: "system", content: tutorSystemPrompt() },
-      { role: "user", content: tutorQuestionContext(q, submittedAnswer, correct) },
-    ];
-    const log = h("div", { class: "ai-chat-log", role: "log", "aria-live": "polite", "aria-relevant": "additions" });
-    const followUp = h("input", {
-      class: "ai-follow-up", type: "text", placeholder: t("aiFollowUpPlaceholder"),
-      autocomplete: "off", "aria-label": t("aiFollowUpPlaceholder"),
-      onkeydown: e => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          e.stopPropagation();
-          sendFollowUp();
-        }
-      },
-    });
-    const sendButton = h("button", { class: "btn ai-send", type: "button", onclick: sendFollowUp }, t("aiSend"));
-    const element = h("section", { class: "ai-chat", "aria-label": t("aiChatTitle") },
-      h("div", { class: "ai-chat-head" }, icon("ai", 17), h("b", {}, t("aiChatTitle"))),
-      log, h("div", { class: "ai-composer" }, followUp, sendButton));
-
-    // The tutor answers in Markdown: it is rendered as HTML for the assistant, while everything the
-    // learner types (and every error message) stays plain, escaped text.
-    function appendMessage(role, text) {
-      const bubble = h("div", { class: `ai-message ${role}` });
-      if (role === "assistant") bubble.innerHTML = renderMarkdown(text);
-      else bubble.textContent = text;
-      log.append(bubble);
-      log.scrollTop = log.scrollHeight;
-      return bubble;
-    }
-    function setBusy(busy) {
-      log.setAttribute("aria-busy", String(busy));
-      followUp.disabled = busy;
-      sendButton.disabled = busy || !followUp.value.trim();
-    }
-
-    async function requestTutor(followUpRequest = false) {
-      tutorController?.abort();
-      const controller = new AbortController();
-      tutorController = controller;
-      const messages = chatHistory.map(message => ({ ...message }));
-      const loading = h("div", { class: "ai-loading", role: "status" },
-        h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiThinking"));
-      log.append(loading);
-      setBusy(true);
-      try {
-        const content = await sendChat({
-          apiKey: config.aiKey, baseUrl: config.aiBaseUrl, model: config.aiModel, messages, signal: controller.signal,
-        });
-        if (tutorDisposed || controller.signal.aborted) return;
-        chatHistory.push({ role: "assistant", content });
-        appendMessage("assistant", content);
-        if (followUpRequest) maybeGeneratePractice();
-      } catch (error) {
-        if (tutorDisposed || error?.name === "AbortError") return;
-        const bubble = appendMessage("error", error.message);
-        bubble.append(h("button", { class: "link ai-error-settings", type: "button", onclick: openAiSettings }, t("aiOpenSettings")));
-      } finally {
-        loading.remove();
-        if (tutorController === controller) {
-          tutorController = null;
-          if (!tutorDisposed) setBusy(false);
-        }
-      }
-    }
-
-    // Opt-in and only on an explicit follow-up: the concept the student just asked about becomes a
-    // question in their own practice queue. Failure is silent apart from a short note — the tutor
-    // answer above it must never be affected.
-    async function maybeGeneratePractice() {
-      const settings = store.get();
-      if (tutorDisposed || !settings.aiAdaptiveQueue || !settings.aiKey || !settings.aiModel) return;
-      queueController?.abort();
-      const controller = new AbortController();
-      queueController = controller;
-      const note = h("div", { class: "ai-queue-note", role: "status", "aria-live": "polite" },
-        h("span", { class: "ai-spinner", "aria-hidden": "true" }), t("aiQueueGenerating"));
-      log.append(note);
-      log.scrollTop = log.scrollHeight;
-      try {
-        const questions = await generateTailoredQuestions({
-          apiKey: settings.aiKey, baseUrl: settings.aiBaseUrl, model: settings.aiModel,
-          lang: getLang(), chatHistory, signal: controller.signal,
-        });
-        if (tutorDisposed || controller.signal.aborted) return;
-        const added = store.enqueueAiQuestions(questions);
-        note.replaceChildren(h("span", {}, t("aiQueueAdded", { n: added })),
-          h("span", { class: "muted" }, ` ${t("aiQueueOpen")}`));
-      } catch (error) {
-        if (tutorDisposed || error?.name === "AbortError") return;
-        note.textContent = t("aiQueueFailed");
-        note.classList.add("error");
-      } finally {
-        if (queueController === controller) queueController = null;
-      }
-    }
-
-    function sendFollowUp() {
-      const text = followUp.value.trim();
-      if (!text || tutorController || tutorDisposed) return;
-      chatHistory.push({ role: "user", content: text });
-      appendMessage("user", text);
-      followUp.value = "";
-      requestTutor(true);
-    }
-    followUp.addEventListener("input", () => { sendButton.disabled = !followUp.value.trim() || Boolean(tutorController); });
-    setBusy(false);
-    return { element, start: requestTutor };
   }
 
   function advance() {
@@ -1162,6 +1334,30 @@ const wheel = { bases: ["A", "U", "G"], aa: null };   // picked bases (1st, 2nd,
 const RING_RADII = [0.4, 0.3, 0.19];
 
 function openWheel() { view = "wheel"; render(); }
+// The snapshot the tutor is given on every message. The wheel changes with every click, so it is rebuilt
+// on each request instead of being sent once when the chat opens.
+// the amino acid as the learner sees it on screen, with the one-letter code as a fallback
+const aaName = one => (byOne[one] ? `${nameOf(byOne[one])} (${one})` : one);
+
+/**
+ * The codon wheel as it is right now.
+ * @param {{ bases: string[], aa: string|null }} state  the wheel (module state unless a test passes its own)
+ */
+export function wheelTutorContext(state = wheel) {
+  const bases = [...(state.bases ?? [])];
+  const codon = bases.join("");
+  const one = GENETIC_CODE[codon];
+  const picked = state.aa ? codonsOf(state.aa) : [];
+  return [
+    `Tool: ${t("tool_wheel")} — an interactive genetic-code wheel.`,
+    `The three rings are set to ${bases.map((base, i) => `${i + 1}. ${base}`).join(", ")} (first, second and third base of the codon).`,
+    `The codon in the middle reads ${codon} = ${one === "*" ? t("aa_stop") : aaName(one)}${codon === START_CODON ? `, which is the ${t("wheel_start")}` : ""}.`,
+    state.aa
+      ? `The learner also picked ${aaName(state.aa)} in the amino-acid list, so the tool lists its ${picked.length} codons: ${picked.join(", ")}.`
+      : "No amino acid is picked in the chip list, so no codon list is shown under the wheel.",
+    "What the learner can do here: click a base in any of the three rings to set that position of the codon (U, C, A and G sit around each ring); click an amino-acid chip to list every codon of that amino acid, and click one of those codons to load it into the rings.",
+  ].join("\n");
+}
 
 function renderWheel() {
   const codon = wheel.bases.join("");
@@ -1202,7 +1398,8 @@ function renderWheel() {
         h("div", { class: "codonchips" }, picked.map(c => h("button", {
           class: `codonchip${codon === c ? " on" : ""}`,
           onclick: () => { wheel.bases = c.split(""); render(); },
-        }, c)))) : h("p", { class: "muted center" }, t("wheel_pick")))));
+        }, c)))) : h("p", { class: "muted center" }, t("wheel_pick"))),
+    toolTutor("tool_wheel")));
 }
 
 // --- genetic code: translate & mutate (Ensembl / FASTA / file) --------------------------------------
@@ -1423,6 +1620,83 @@ function sourceLabel() {
   return [name, transcript.transcriptId, `${transcript.wild.length} nt`].filter(Boolean).join(" · ");
 }
 
+// The snapshot the tutor is given on every message. The learner mutates the sequence between two
+// answers, so the whole alignment is read again for each request instead of being sent once.
+// the codons of one track that reach into the visible window, in triplet notation
+function windowCodons(codons, mark, win) {
+  return codons
+    .filter(codon => codon.endCol >= win.start && codon.startCol <= win.end - 1)
+    .map(codon => (mark ? mark(codon) : codon.bases))
+    .join(" ");
+}
+
+// a short window of one peptide around the residue where the two chains part company
+function peptideAround(protein, at, span = 12) {
+  if (!protein) return "(empty)";
+  if (at == null) return `${protein.slice(0, span * 2)}${protein.length > span * 2 ? "…" : ""} (the chains are identical here)`;
+  const from = Math.max(0, at - span), to = Math.min(protein.length, at + span + 1);
+  return `${from > 0 ? "…" : ""}${protein.slice(from, to)}${to < protein.length ? "…" : ""} (residues ${from + 1}-${to} of ${protein.length})`;
+}
+
+/**
+ * Translate & mutate as it is right now: the loaded source, the reading frame, the visible window with
+ * its codons, every edit and the consequence the banner reports.
+ * @param {object} meta  the transcript state (module state unless a test passes its own)
+ */
+export function translateTutorContext(meta = transcript) {
+  const lines = [`Tool: ${t("tool_translate")} — an interactive mRNA alignment the learner can mutate.`];
+  if (meta.status !== "ready") {
+    lines.push("No sequence is loaded yet; the screen shows the loader: an Ensembl gene-symbol field (TP53, HBB, CFTR…), a box for pasted FASTA or raw RNA/DNA, and a file input (.fasta, .fa, .fna, .txt).");
+    if (meta.busy) lines.push("A lookup is running at this moment.");
+    else if (meta.loadError) lines.push(`The last load failed: ${t(meta.loadError.key, meta.loadError.params)}`);
+    return lines.join("\n");
+  }
+
+  const state = analyze(meta.columns, { frame: meta.frame, orfStart: meta.orfStart });
+  const win = windowSlice(state.cells, meta.windowStart, meta.windowLength);
+  const source = meta.symbol ?? t("tr_source_" + (meta.source ?? "paste"));
+  const consequence = state.consequence;
+  const edits = state.cells.map((cell, index) => ({ cell, index })).filter(entry => entry.cell.edited);
+
+  lines.push(
+    `Loaded source: ${source}${meta.transcriptId ? ` (transcript ${meta.transcriptId})` : ""}, ${meta.wild.length} nucleotides, stored as RNA (U instead of T).`,
+    `Edits applied to the sequence: ${state.edits}.`,
+    `Reading frame: +${meta.frame + 1}${meta.orfStart == null
+      ? ", the sequence has no AUG, so codon 1 starts at the first base"
+      : `, translation starts at the AUG at nucleotide ${meta.orfStart + 1}`}; codon numbers count from the first base of that frame.`,
+    `On screen: nucleotides ${win.from + 1}-${win.to + 1} of ${meta.wild.length}, the wild-type reference above the mutated track.`,
+  );
+  const upstream = win.cells.filter(cell => cell.wt != null && cell.wtCodon == null).map(cell => cell.wt).join("");
+  if (upstream) lines.push(`Bases in the window upstream of the first codon (not translated): ${upstream}`);
+  lines.push(
+    `Wild-type codons in the window: ${windowCodons(state.codons.wt, null, win) || "(none)"}`,
+    `Mutated codons in the window (* marks a codon that differs from the wild type): ${windowCodons(state.codons.mut, codon => (state.changed.mut.has(codon.index) ? `${codon.bases}(${codon.aa ? trLabel(codon.aa) : "?"}*)` : codon.bases), win) || "(none)"}`,
+  );
+  if (edits.length) {
+    const describe = ({ cell, index }) => {
+      if (cell.ins) {
+        const before = state.cells.slice(0, index).reverse().find(other => other.wtPos != null);
+        return `${cell.mut} inserted after nucleotide ${before ? before.wtPos + 1 : 1}`;
+      }
+      if (cell.mut == null) return `${cell.wt} deleted at nucleotide ${cell.wtPos + 1}`;
+      return `${cell.wt} -> ${cell.mut} at nucleotide ${cell.wtPos + 1}`;
+    };
+    const listed = edits.slice(0, 8).map(describe).join("; ");
+    lines.push(`The edits, one by one: ${listed}${edits.length > 8 ? `; and ${edits.length - 8} more` : ""}.`);
+  }
+  lines.push(
+    `The banner reports: ${consequence.status === "nonsense"
+      ? t("tr_c_nonsense", { n: consequence.codon ?? "?" })
+      : t("tr_c_" + consequence.status)} — ${verdictNote(state)}`,
+    `Peptides: wild type ${state.wtProtein.length} aa, mutated ${state.mutProtein.length} aa.`,
+    `Wild-type peptide around the change: ${peptideAround(state.wtProtein, consequence.divergeAt)}`,
+    `Mutated peptide around the change: ${peptideAround(state.mutProtein, consequence.divergeAt)}`,
+    "What the learner can do here: click any nucleotide to open the mutation menu (substitute a base, insert a base before or after, delete it); the +1/+2/+3 pills switch the reading frame; the arrow buttons and the length selector move the visible window; Undo steps back one edit and Reset to wild type removes them all; the loader can fetch another gene or load another FASTA.",
+  );
+  return lines.join("\n");
+}
+
+
 function renderTranslate() {
   closeTranslatePopover();
   trScrollLeft = trDom?.grid?.scrollLeft ?? trScrollLeft;   // the view must not jump when the page is rebuilt
@@ -1430,7 +1704,8 @@ function renderTranslate() {
   app.replaceChildren(h("div", { class: "page" },
     toolHeader("tool_translate", "tr_summary"),
     translateLoader(),
-    transcript.status === "ready" ? translateWorkspace() : null));
+    transcript.status === "ready" ? translateWorkspace() : null,
+    toolTutor("tool_translate")));
   if (trDom?.grid) trDom.grid.scrollLeft = trScrollLeft;
 }
 

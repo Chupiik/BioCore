@@ -1,6 +1,6 @@
 // Small OpenAI-compatible client for e-INFRA AI. Keys are supplied by the caller
 // and are never written to storage, logs, or source code by this module.
-import { t } from "./i18n.js?v=20261206m";
+import { t } from "./i18n.js?v=20261206o";
 
 function httpError(status) {
   const key = status === 401 ? "aiError401" : status === 403 ? "aiError403" : status === 404 ? "aiError404" : status === 429 ? "aiError429" : "aiErrorHttp";
@@ -46,11 +46,29 @@ export async function fetchModels(apiKey, baseUrl) {
     .sort((a, b) => a.localeCompare(b));
 }
 
-export async function sendChat({ apiKey, baseUrl, model, messages, signal }) {
+// --- reasoning effort ----------------------------------------------------------------------------
+// Reasoning models behind OpenAI-compatible endpoints take an optional `reasoning_effort`. Only the
+// three levels every reasoning model understands are offered, and an empty value means "send nothing",
+// so a plain (non-reasoning) model keeps working exactly as before.
+export const REASONING_EFFORTS = ["low", "medium", "high"];
+
+/** A stored setting value, or "" when it is not a level this client will send. */
+export const normaliseReasoningEffort = value => (REASONING_EFFORTS.includes(value) ? value : "");
+
+/**
+ * The JSON body of one chat completion. `reasoning_effort` is only added when the learner picked a
+ * level: a wrong guess would otherwise make an unsupported model reject the whole request.
+ */
+export function completionBody(model, messages, effort) {
+  const level = normaliseReasoningEffort(effort);
+  return { model: String(model ?? "").trim(), messages, ...(level ? { reasoning_effort: level } : {}) };
+}
+
+export async function sendChat({ apiKey, baseUrl, model, messages, reasoningEffort, signal }) {
   const modelId = String(model ?? "").trim();
   if (!modelId) throw new Error(t("aiModelRequired"));
   const payload = await request("/chat/completions", {
-    apiKey, baseUrl, method: "POST", body: { model: modelId, messages }, signal,
+    apiKey, baseUrl, method: "POST", body: completionBody(modelId, messages, reasoningEffort), signal,
   });
   const content = payload?.choices?.[0]?.message?.content;
   if (typeof content !== "string") throw new Error(t("aiErrorResponse"));
@@ -98,7 +116,9 @@ export function parseTailoredQuestions(content) {
   return questions;
 }
 
-export async function generateTailoredQuestions({ apiKey, baseUrl, model, lang = "en", chatHistory = [], signal } = {}) {
+export async function generateTailoredQuestions({
+  apiKey, baseUrl, model, reasoningEffort, lang = "en", chatHistory = [], signal,
+} = {}) {
   const modelId = String(model ?? "").trim();
   if (!modelId) throw new Error(t("aiModelRequired"));
   const language = LANGUAGE_NAMES[lang] ?? LANGUAGE_NAMES.en;
@@ -119,13 +139,10 @@ export async function generateTailoredQuestions({ apiKey, baseUrl, model, lang =
   ].join("\n");
   const payload = await request("/chat/completions", {
     apiKey, baseUrl, method: "POST", signal,
-    body: {
-      model: modelId,
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: `Conversation so far:\n\n${transcript || "(no messages)"}\n\nReturn the JSON now.` },
-      ],
-    },
+    body: completionBody(modelId, [
+      { role: "system", content: system },
+      { role: "user", content: `Conversation so far:\n\n${transcript || "(no messages)"}\n\nReturn the JSON now.` },
+    ], reasoningEffort),
   });
   const content = payload?.choices?.[0]?.message?.content;
   if (typeof content !== "string") throw new Error(t("aiErrorResponse"));

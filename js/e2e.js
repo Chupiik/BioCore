@@ -1,6 +1,6 @@
 // Clicks through the whole app in an iframe, the way a learner would, and checks what appears on screen.
-import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js?v=20261206m";
-import { setLang, LANGS, t } from "./i18n.js?v=20261206m";
+import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js?v=20261206o";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206o";
 
 const KEY = "biocore.aminoacids.v2";
 const BACKUP = "biocore.e2e.backup";

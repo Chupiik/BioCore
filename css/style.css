@@ -248,12 +248,14 @@ textarea.ai-control { min-height: 82px; resize: vertical; }
 .ai-status:empty { display: none; }
 .ai-status.error { color: var(--bad); font-weight: 650; }
 
-.lfoot .ai-chat {
-  --c: var(--primary); flex: 0 0 100%; min-width: 0; display: grid; gap: 10px;
+/* the tutor panel: in a lesson it sits in the footer row, in a tool page under the tool itself */
+.ai-chat {
+  --c: var(--primary); min-width: 0; display: grid; gap: 10px;
   padding: 12px; border: 1px solid var(--line); border-radius: 16px;
   background: var(--surface); color: var(--text);
 }
-.ai-chat-head { display: flex; align-items: center; gap: 7px; color: var(--c); font-size: .85rem; }
+.lfoot .ai-chat { flex: 0 0 100%; }
+.ai-chat-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; row-gap: 4px; color: var(--c); font-size: .85rem; }
 .ai-chat-log {
   display: grid; gap: 8px; max-height: 260px; overflow-y: auto; overscroll-behavior: contain;
   padding-right: 4px; scrollbar-color: var(--line) transparent;
@@ -279,11 +281,27 @@ textarea.ai-control { min-height: 82px; resize: vertical; }
 .ai-composer { display: flex; gap: 8px; }
 .ai-follow-up { flex: 1; font-size: .88rem; }
 .ai-send { padding: 8px 15px; border-radius: 11px; box-shadow: 0 2px 0 var(--line); }
-.lfoot .ai-setup {
-  flex: 0 0 100%; justify-self: start; width: fit-content; max-width: 100%; padding: 7px 10px;
+/* reasoning effort: picked in the settings sheet, and again mid-conversation in the chat header */
+.ai-notes { display: grid; gap: 5px; }
+.ai-reasoning-field {
+  display: flex; align-items: center; gap: 6px; margin-left: auto;
+  color: var(--muted); font-size: .76rem; font-weight: 650;
+}
+.ai-reasoning {
+  padding: 3px 7px; border: 1.5px solid var(--line); border-radius: 9px;
+  background: var(--bg); color: var(--text); font-size: .76rem; font-weight: 700;
+}
+.ai-reasoning:focus { border-color: var(--primary); }
+.ai-setup {
+  justify-self: start; width: fit-content; max-width: 100%; padding: 7px 10px;
   border-width: 1px; border-radius: 10px; box-shadow: none; background: transparent;
   color: var(--text); font-size: .76rem; font-weight: 600; text-align: left;
 }
+.lfoot .ai-setup { flex: 0 0 100%; }
+/* the tutor under an interactive tool (codon wheel, translate & mutate) */
+.tutor-block { gap: 8px; }
+.tutor-intro { margin: 0; font-size: .8rem; line-height: 1.5; }
+.tutor-block .ai-chat-log { max-height: 320px; }
 
 /* ---- opt-in tailored practice queue --------------------------------------------------------- */
 .ai-toggle { display: flex; align-items: flex-start; gap: 9px; font-size: .88rem; font-weight: 700; cursor: pointer; }
