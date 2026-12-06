@@ -4,7 +4,7 @@
 // Everything except the two fetch helpers is pure data in, data out: the view in js/app.js only
 // renders what these functions return, and js/tests.js can exercise the mutation logic without a
 // browser UI. See the note on `analyze` for how the two tracks stay column-aligned.
-import { GENETIC_CODE, translate } from "./questions.js?v=20261206l";
+import { GENETIC_CODE, translate } from "./questions.js?v=20261206m";
 
 export const RNA_BASES = ["A", "U", "G", "C"];
 // the lengths the window selector offers; multiples of three keep codon brackets tidy

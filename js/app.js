@@ -1,19 +1,19 @@
 // ?v= on every local module import is a cache-busting tag shared by index.html and all js/*.js files:
 // the browser must never mix a new entry file with a stale cached module. Bump it everywhere at once.
-import * as store from "./store.js?v=20261206l";
-import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206l";
-import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206l";
+import * as store from "./store.js?v=20261206m";
+import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206m";
+import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206m";
 import {
   AMINO_UNITS, GENETIC_UNITS, BASES, CHEM, CODONS, GENETIC_CODE, START_CODON,
   aiQueueQuestion, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics,
   prettyFormula, topicSrsPrefix,
-} from "./questions.js?v=20261206l";
-import { drawStructure } from "./structure.js?v=20261206l";
-import { createSprint } from "./sprint.js?v=20261206l";
+} from "./questions.js?v=20261206m";
+import { drawStructure } from "./structure.js?v=20261206m";
+import { createSprint } from "./sprint.js?v=20261206m";
 import {
   DEFAULT_WINDOW, WINDOW_SIZES, RNA_BASES as TR_BASES, analyze, createAlignment, defaultWindowStart,
   deleteColumn, editCount, fetchGeneSequence, insertColumn, sanitizeSequence, substituteColumn, windowSlice,
-} from "./translator.js?v=20261206l";
+} from "./translator.js?v=20261206m";
 
 const app = document.getElementById("app");
 const XP_CORRECT = 10;

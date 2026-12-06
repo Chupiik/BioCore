@@ -1,6 +1,6 @@
 // Small OpenAI-compatible client for e-INFRA AI. Keys are supplied by the caller
 // and are never written to storage, logs, or source code by this module.
-import { t } from "./i18n.js?v=20261206l";
+import { t } from "./i18n.js?v=20261206m";
 
 function httpError(status) {
   const key = status === 401 ? "aiError401" : status === 403 ? "aiError403" : status === 404 ? "aiError404" : status === 429 ? "aiError429" : "aiErrorHttp";

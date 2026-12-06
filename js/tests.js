@@ -3,16 +3,16 @@
 import {
   AMINO_UNITS, GENETIC_UNITS, CODONS, GENETIC_CODE, PROPERTY_IDS, STOP_CODONS, START_CODON,
   aaOfCodon, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics, translate,
-} from "./questions.js?v=20261206l";
-import { setLang, LANGS, t } from "./i18n.js?v=20261206l";
-import { parseTailoredQuestions } from "./ai.js?v=20261206l";
-import { createSprint } from "./sprint.js?v=20261206l";
-import { renderMarkdown } from "./app.js?v=20261206l";
-import * as store from "./store.js?v=20261206l";
+} from "./questions.js?v=20261206m";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206m";
+import { parseTailoredQuestions } from "./ai.js?v=20261206m";
+import { createSprint } from "./sprint.js?v=20261206m";
+import { renderMarkdown } from "./app.js?v=20261206m";
+import * as store from "./store.js?v=20261206m";
 import {
   analyze, createAlignment, deleteColumn, insertColumn, mutatedSequence, sanitizeSequence,
   substituteColumn, windowSlice,
-} from "./translator.js?v=20261206l";
+} from "./translator.js?v=20261206m";
 
 const aas = await (await fetch("data/amino_acids.json")).json();
 const out = document.getElementById("out");

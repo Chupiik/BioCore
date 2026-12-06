@@ -10,11 +10,17 @@ const XP_PER_LEVEL = 200;
 
 export const MODULES = ["amino", "genetic"];
 
+// The e-INFRA AI endpoint every learner starts with. A save written before the endpoint moved still
+// carries the old address, so `load` moves those over — and only those — to the new default.
+export const DEFAULT_AI_BASE_URL = "https://llm.ai.e-infra.cz/v1/";
+const LEGACY_AI_BASE_URLS = ["https://chat.ai.e-infra.cz/api/v1"];
+const normaliseBaseUrl = value => String(value ?? "").trim().replace(/\/+$/, "");
+
 const fresh = () => ({
   xp: 0, streak: 0, lastDay: null, dayXp: {}, goal: 50,
   lang: "en", theme: "dark",
   aiKey: "",
-  aiBaseUrl: "https://chat.ai.e-infra.cz/api/v1",
+  aiBaseUrl: DEFAULT_AI_BASE_URL,
   aiModel: "",
   aiStyle: "concise",       // "concise" | "detailed" | "socratic"
   aiCustomPrompt: "",
@@ -47,6 +53,11 @@ export function load() {
   if (!state.srs || typeof state.srs !== "object" || Array.isArray(state.srs)) state.srs = {};
   if (state.srsTopics !== null && !Array.isArray(state.srsTopics)) state.srsTopics = null;
   if (!Array.isArray(state.mutedQuestions)) state.mutedQuestions = [];
+  // the default AI endpoint moved: follow the move, but keep an address the learner typed themselves
+  const baseUrl = typeof state.aiBaseUrl === "string" ? normaliseBaseUrl(state.aiBaseUrl) : "";
+  if (!baseUrl || LEGACY_AI_BASE_URLS.some(legacy => normaliseBaseUrl(legacy) === baseUrl)) {
+    state.aiBaseUrl = DEFAULT_AI_BASE_URL;
+  }
 }
 
 export function save() {

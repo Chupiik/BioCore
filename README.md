@@ -45,7 +45,7 @@ BioCore connects the two using modern learning science (spaced repetition, activ
 
 **AI tutor (bring your own e-INFRA AI key)**
 
-* After every answer, an optional AI tutor explains why the answer was right or wrong and answers follow-up questions, in English, Czech or Slovak.
+* After every answer, an optional AI tutor explains why the answer was right or wrong and answers follow-up questions, in English, Czech or Slovak. The settings start on the e-INFRA AI endpoint `https://llm.ai.e-infra.cz/v1/`; anyone whose key lives on another OpenAI-compatible service can change the endpoint (and the model) there.
 
 * Opt-in tailored practice: when the setting is on and an API key is configured, a follow-up question in the tutor chat is turned into 1–2 multiple-choice questions about exactly that concept. They are stored in a personal practice queue in this browser, where they can be practised, skipped or deleted one by one, or cleared. The queue is capped at 30 items and is cleared when learning progress is reset; the AI settings and the opt-in choice are kept.
 
