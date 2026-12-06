@@ -3,12 +3,16 @@
 import {
   AMINO_UNITS, GENETIC_UNITS, CODONS, GENETIC_CODE, PROPERTY_IDS, STOP_CODONS, START_CODON,
   aaOfCodon, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics, translate,
-} from "./questions.js?v=20261206a";
-import { setLang, LANGS, t } from "./i18n.js?v=20261206a";
-import { parseTailoredQuestions } from "./ai.js?v=20261206a";
-import { createSprint } from "./sprint.js?v=20261206a";
-import { renderMarkdown } from "./app.js?v=20261206a";
-import * as store from "./store.js?v=20261206a";
+} from "./questions.js?v=20261206l";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206l";
+import { parseTailoredQuestions } from "./ai.js?v=20261206l";
+import { createSprint } from "./sprint.js?v=20261206l";
+import { renderMarkdown } from "./app.js?v=20261206l";
+import * as store from "./store.js?v=20261206l";
+import {
+  analyze, createAlignment, deleteColumn, insertColumn, mutatedSequence, sanitizeSequence,
+  substituteColumn, windowSlice,
+} from "./translator.js?v=20261206l";
 
 const aas = await (await fetch("data/amino_acids.json")).json();
 const out = document.getElementById("out");
@@ -111,6 +115,78 @@ check(tr1.protein === "MA" && tr1.stop === 6, "AUGGCUUAAGGG must translate to MA
 check(translate("CAUGGCUUAA", 0).protein === "HGL" && translate("CAUGGCUUAA", 1).protein === "MA",
   "the same sequence in frame +1 and +2 must give different proteins");
 check(translate("AUG").stop === null, "a sequence without a stop codon must report stop = null");
+
+// --- genetic code: the anchored alignment engine (js/translator.js) ---------------------------
+// The mutation visualiser stands or falls with these rules, so they are checked without a DOM.
+{
+  const seq = "AUGGCUAAAUGGUAA";                       // Met Ala Lys Trp Stop
+  const base = createAlignment(seq);
+  const wild = analyze(base, { orfStart: 0 });
+  check(wild.consequence.status === "wild" && wild.wtProtein === "MAKW", "an untouched sequence is wild type with the peptide MAKW");
+  check(wild.codons.wt.length === 5 && wild.codons.wt[4].aa === "*", "the wild-type track shows four codons and the stop");
+  check(wild.cells.length === seq.length && wild.cells.every((cell, i) => cell.wtPos === i),
+    "a fresh alignment has one column per base, in order");
+
+  const silent = analyze(substituteColumn(base, 8, "G"), { orfStart: 0 });
+  check(silent.consequence.status === "silent" && silent.mutProtein === "MAKW" && silent.consequence.codon === 3,
+    "AAA -> AAG keeps lysine: a silent mutation of codon 3");
+
+  const missense = analyze(substituteColumn(base, 7, "G"), { orfStart: 0 });
+  check(missense.consequence.status === "missense" && missense.mutProtein === "MARW",
+    "AAA -> AGA turns Lys into Arg: a missense mutation");
+
+  const nonsense = analyze(substituteColumn(base, 11, "A"), { orfStart: 0 });
+  check(nonsense.consequence.status === "nonsense" && nonsense.mutProtein === "MAK" && nonsense.consequence.codon === 4,
+    "UGG -> UGA truncates the peptide at codon 4: a nonsense mutation");
+
+  // zero layout jitter: a deletion keeps its own column, so nothing to its right moves
+  const deleted = deleteColumn(base, 4);
+  const aligned = analyze(deleted, { orfStart: 0 });
+  check(deleted.length === seq.length && deleted[4].mut === null && deleted[4].wtPos === 4,
+    "a deletion leaves a fixed-width gap in its own column");
+  check(aligned.cells.every((cell, i) => cell.wtPos === i), "no wild-type column moves after a deletion");
+  check(aligned.consequence.status === "frameshift" && mutatedSequence(deleted).length === seq.length - 1,
+    "deleting one base shifts the reading frame");
+
+  let inframe = base;
+  for (const i of [5, 4, 3]) inframe = deleteColumn(inframe, i);        // exactly one codon (GCU)
+  check(analyze(inframe, { orfStart: 0 }).consequence.status === "inframe",
+    "removing one whole codon is an in-frame deletion");
+
+  let inserted = insertColumn(base, 2, "after", "A");
+  inserted = insertColumn(inserted, 3, "after", "G");
+  inserted = insertColumn(inserted, 4, "after", "U");
+  const insertion = analyze(inserted, { orfStart: 0 });
+  check(inserted.length === seq.length + 3 && inserted[3].wt === null && inserted[3].ins === true,
+    "an insertion adds a column with an empty wild-type slot");
+  check(insertion.consequence.status === "inframe", "inserting three bases keeps the reading frame");
+  const insertionWindow = windowSlice(insertion.cells, 0, 9);
+  check(insertionWindow.cells.filter(cell => cell.ins).length === 3, "inserted columns travel with their window");
+
+  // an edit in the 5' UTR of the window must not be called a frameshift
+  const utr = createAlignment("GGGAUGGCUAAAUGGUAA");
+  const outside = analyze(deleteColumn(utr, 0), { orfStart: 3 });
+  check(outside.consequence.status === "silent" && outside.mutProtein === outside.wtProtein && outside.consequence.hitCodon === null,
+    "a deletion upstream of the start codon leaves the peptide alone");
+
+  // a substitution before a frameshift keeps its own colour, and the shift is reported where it starts
+  const mixed = deleteColumn(substituteColumn(base, 7, "G"), 10);
+  const mixedView = analyze(mixed, { orfStart: 0 });
+  check(mixedView.consequence.status === "frameshift" && mixedView.consequence.codon === 4,
+    `the frameshift should be reported at the first deleted base, not at the earlier substitution (got ${mixedView.consequence.codon})`);
+  check(mixedView.changed.mut.get(2) === "missense" && mixedView.changed.mut.get(3) === "frameshift",
+    "a substitution keeps its missense colour next to a frameshift");
+
+  const windowed = windowSlice(wild.cells, 3, 9);
+  check(windowed.cells.length === 9 && windowed.from === 3 && windowed.to === 11,
+    "the window shows exactly the bases it was asked for");
+
+  const cleaned = sanitizeSequence(">TP53 test\n1 aug gcu\nAAA tgg\n");
+  check(cleaned.ok && cleaned.sequence === "AUGGCUAAAUGG", "a FASTA record is stripped of its header, digits and T");
+  const bad = sanitizeSequence("AUG?C");
+  check(!bad.ok && bad.error === "invalid" && bad.invalid.includes("?"), "an invalid base is reported");
+  check(!sanitizeSequence("  \n>only a header\n").ok, "an empty record is reported as empty");
+}
 
 // --- genetic code: the quizzes follow the table and offer exactly one right answer -------------
 // Every genetic lesson must teach a concept, and every answer must be derivable from the table.

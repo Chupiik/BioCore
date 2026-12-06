@@ -41,7 +41,7 @@ BioCore connects the two using modern learning science (spaced repetition, activ
 
 * Every answer comes with a written explanation of *why*, shown whether the answer was right or wrong.
 
-* Translate & Mutate it: take a piece of real human mRNA, find the start codon and reading frame in a 3-tier visualizer. Delete a single nucleotide to instantly watch the reading frame shift and cause a premature stop.
+* Translate & Mutate it: load a real human transcript by gene symbol from Ensembl (TP53, HBB, CFTR…) or paste/upload your own FASTA. The tool opens on the start codon and stacks a wild-type reference track above a mutated track, column by column (one fixed-width column per base), so clicking any nucleotide can substitute, insert or delete it without the view jumping. The re-grouped codons, the amino acid badges and a wild-type-vs-mutant peptide strip show at once whether the edit was silent, missense, nonsense, a frameshift or an in-frame indel.
 
 **AI tutor (bring your own e-INFRA AI key)**
 
@@ -150,9 +150,9 @@ What they cover, and a checklist for testing by hand, is in [TESTING.md](TESTING
 Serve the folder over HTTP (ES modules do not load from `file://`), for example `python -m http.server 8000`, then open
 `http://localhost:8000/`.
 
-The app has no build step, so the browser must be told when a module changed: every local module import, and the
-`<script type="module">` tag in `index.html`, `tests.html` and `e2e.html`, carries the same cache-busting tag
-(`?v=...`). **Bump that string in all of them at once** when you edit any file in `js/`. If only some of the URLs
-change, the browser can mix a new entry file with a stale cached module and refuse to start with an error such as
-`does not provide an export named ...`. A one-off hard reload (Ctrl+Shift+R) clears an older page that was opened
-before the change.
+The app has no build step, so the browser must be told when a module changed: every local module import, the
+`<script type="module">` tag in `index.html`, `tests.html` and `e2e.html`, and the stylesheet link in `index.html`
+carry the same cache-busting tag (`?v=...`). **Bump that string in all of them at once** when you edit any file in
+`js/` or `css/style.css`. If only some of the URLs change, the browser can mix a new entry file with a stale cached
+module and refuse to start with an error such as `does not provide an export named ...`. A one-off hard reload
+(Ctrl+Shift+R) clears an older page that was opened before the change.

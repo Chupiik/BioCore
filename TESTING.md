@@ -11,7 +11,7 @@ Needs Google Chrome and an internet connection, and takes a few minutes. It runs
 | Part | Files | What it checks |
 |---|---|---|
 | Logic | `tests.html`, `js/tests.js` | questions, genetic code, Letter sprint, points, day streak, saved progress |
-| Click-through | `e2e.html`, `js/e2e.js` | all lessons, tools, cards, languages, theme, reset, 390 px width, TP53 against UniProt |
+| Click-through | `e2e.html`, `js/e2e.js` | all lessons, tools, cards, languages, theme, reset, 390 px width, TP53 against UniProt, the sequence loader (Ensembl, paste, invalid input) and the mutation popover (substitute, insert, delete, undo, reset) |
 | Data | `check_data.py` | `data/amino_acids.json` against PubChem, Biopython and Wikipedia |
 
 The pages can also be opened by hand: run `python3 -m http.server`, then go to `/tests.html` or `/e2e.html`.

@@ -2,8 +2,8 @@
 // Every question is built at run time from the amino acid table (data/amino_acids.json); nothing is
 // written by hand, and each question carries its own correctness check (isCorrect) so a test can
 // confirm that exactly one answer is right.
-import { t, nameOf } from "./i18n.js?v=20261206a";
-import { MAX_STRENGTH } from "./store.js?v=20261206a";
+import { t, nameOf } from "./i18n.js?v=20261206l";
+import { MAX_STRENGTH } from "./store.js?v=20261206l";
 
 export const CHEM = ["aliphatic", "aromatic", "sulfur", "hydroxyl", "basic", "acidic", "amide"];
 export const HYDRO = ["hydrophobic", "neutral", "hydrophilic"];

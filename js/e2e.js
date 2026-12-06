@@ -1,6 +1,6 @@
 // Clicks through the whole app in an iframe, the way a learner would, and checks what appears on screen.
-import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js?v=20261206a";
-import { setLang, LANGS, t } from "./i18n.js?v=20261206a";
+import { AMINO_UNITS, GENETIC_UNITS, BASES, CODONS, GENETIC_CODE, codonsOf } from "./questions.js?v=20261206l";
+import { setLang, LANGS, t } from "./i18n.js?v=20261206l";
 
 const KEY = "biocore.aminoacids.v2";
 const BACKUP = "biocore.e2e.backup";
@@ -223,25 +223,13 @@ async function translateTool() {
   where = "translate & mutate (internet)";
   await chooseModule("genetic");
   click($$(".toolcard")[1], "translate");
-  if (!await until(() => $(".tiers"), 30000)) {
+  // the tool opens on the canonical TP53 transcript; the loader offers paste and file as well
+  if (!await until(() => $(".tr-grid"), 30000)) {
     check(false, "the TP53 mRNA did not load from Ensembl");
     return goHome();
   }
   checkScreen("translate");
-  const nts = f => $$(".tier")[f].querySelectorAll(".nt");
-  const text = f => [...nts(f)].map(b => b.textContent).join("");
-  const length = () => Number($(".chips .chip b").textContent);
-  // deleting the k-th shown nucleotide must remove exactly that one, in every reading frame
-  for (const f of [0, 1, 2]) {
-    const before = text(f), total = length();
-    const k = [...nts(f)].findIndex((b, i) => i >= 10 && !b.closest(".codon").classList.contains("start"));
-    click(nts(f)[k], "nucleotide");
-    const expected = (before.slice(0, k) + before.slice(k + 1)).slice(0, before.length - 3);
-    check(length() === total - 1, `frame +${f + 1}: the sequence did not get one base shorter`);
-    check(text(f).startsWith(expected), `frame +${f + 1}: a different nucleotide was deleted than the one clicked`);
-    click($(".tr-actions .btn"), "reset");
-  }
-  click($$(".tr-actions .btn")[1], "jump to the start codon");
+  check($(".tr-meta").textContent.includes("ENST"), "the resolved transcript id is shown next to the gene");
   const protein = $(".prot-seq")?.textContent ?? "";
   try {
     const fasta = await (await fetch(UNIPROT_TP53)).text();
@@ -250,14 +238,76 @@ async function translateTool() {
   } catch (e) {
     check(false, `could not load the UniProt reference: ${e.message}`);
   }
-  // one base deleted shortly after the start codon: frameshift, premature stop
-  const lockedTier = () => $$(".tier").findIndex(el => el.classList.contains("on"));
-  const f = lockedTier();
-  const start = [...nts(f)].findIndex(b => b.closest(".codon.start"));
-  click(nts(f)[start + 4], "nucleotide after the start codon");
-  check($(".prot-seq").textContent !== protein, "the protein did not change after a frameshift");
-  check(Boolean($(".chip.bad")), "no premature stop is reported after the frameshift");
-  click($(".tr-actions .btn"), "reset");
+
+  // a short pasted sequence, so every rule below can be checked by eye
+  const pasteSummary = $(".tr-paste > summary");
+  click(pasteSummary, "paste a sequence");
+  const textarea = $(".tr-textarea");
+  const loadButton = $(".tr-paste .btn.primary");
+  textarea.value = ">demo\nAUG GCU AAA UGG UAA";
+  textarea.dispatchEvent(new (win().Event)("input", { bubbles: true }));
+  click(loadButton, "load the pasted sequence");
+  check(await until(() => $$(".tr-row.wt .tr-nt").length === 15), "the pasted sequence did not reach the grid");
+  checkScreen("translate pasted");
+
+  const wtRow = () => $$(".tr-row.wt .tr-nt");
+  const mutRow = () => $$(".tr-row.mut .tr-nt");
+  const wtText = () => wtRow().map(b => b.textContent).join("");
+  const mutText = () => mutRow().map(b => b.textContent).join("");
+  const gridHeight = () => Math.round($(".tr-grid").getBoundingClientRect().height);
+  const badge = () => $(".tr-badge")?.textContent ?? "";
+  const pick = text => [...$$(".tr-popover .tr-pop-btn")].find(b => b.textContent === text);
+
+  check(wtText() === "AUGGCUAAAUGGUAA" && mutText() === "AUGGCUAAAUGGUAA", "both tracks show the same untouched sequence");
+  check($$(".tr-row.wt .tr-aa").length === 5, "every codon gets an amino acid badge, including the stop");
+
+  // substitution through the popover: AAA -> AGA, Lys -> Arg
+  const height = gridHeight();
+  click(wtRow()[7], "the second base of codon 3");
+  check(Boolean($(".tr-popover")), "clicking a nucleotide opens the mutation menu");
+  click(pick("G"), "substitute with G");
+  check(!$(".tr-popover"), "the menu closes after a mutation");
+  check(badge().includes("Missense"), `a Lys -> Arg change should be a missense mutation, banner says "${badge()}"`);
+  check(mutRow()[7].textContent === "G" && mutRow()[7].classList.contains("sub"), "the substituted base is highlighted");
+  check(wtRow()[7].textContent === "A", "the wild-type reference still shows the original base");
+  check(gridHeight() === height, `the grid changed height after a substitution (${height} -> ${gridHeight()})`);
+  check($(".tr-row").children.length === 15, "a substitution adds no column");
+
+  // deletion: the gap stays in its own column and the downstream bases keep their pairing
+  const beforeDelete = wtText();
+  click(mutRow()[7], "the mutated base");
+  click($(".tr-popover .tr-pop-del"), "delete the base");
+  check(mutRow()[7].textContent.trim() === "–" && mutRow()[7].classList.contains("del"),
+    "a deletion leaves a gap placeholder in the mutated track");
+  check(wtRow()[7].textContent === "A", "the deleted column still shows the wild-type base above the gap");
+  check(wtText() === beforeDelete, "a deletion must not move the wild-type reference");
+  check(mutRow().filter(b => !b.classList.contains("gap")).length === 14, "the mutated track is one base shorter");
+  check(badge().includes("Frameshift"), `deleting one base is a frameshift, banner says "${badge()}"`);
+
+  // undo brings the substituted base back, reset returns to the wild type
+  click($$(".tr-actions .btn")[0], "undo");
+  check(mutRow()[7].textContent === "G", "undo brings the substituted base back");
+  click($$(".tr-actions .btn")[1], "reset to wild type");
+  check(mutText() === "AUGGCUAAAUGGUAA", "reset restores the wild type");
+  check(badge().includes("Wild-Type"), `reset should report the wild type, banner says "${badge()}"`);
+
+  // insertion: the wild-type track gets a spacer so nothing downstream shifts sideways
+  click(wtRow()[4], "a base in codon 2");
+  click(pick("+A"), "insert A before this base");
+  check(mutRow().length === 16, "an insertion adds one column");
+  check($$(".tr-row.wt .tr-nt.gap").length === 1, "the wild-type track shows a spacer beside the insertion");
+  check(badge().includes("Frameshift"), `inserting one base is a frameshift, banner says "${badge()}"`);
+  click($$(".tr-actions .btn")[1], "reset to wild type");
+
+  // an invalid pasted sequence is refused without losing the loaded one
+  const area = $(".tr-textarea");
+  area.value = "AUG?C";
+  area.dispatchEvent(new (win().Event)("input", { bubbles: true }));
+  click($(".tr-paste .btn.primary"), "load an invalid sequence");
+  check(Boolean($(".tr-note.bad")), "an invalid sequence is refused with a message");
+  check(wtRow().length === 15, "a refused sequence leaves the loaded one in place");
+  checkScreen("translate refused");
+
   await goHome();
 }
 
@@ -301,7 +351,7 @@ async function smallScreen() {
     checkScreen("home");
     for (let i = 0; i < $$(".toolcard").length; i++) {
       click($$(".toolcard")[i], "tool");
-      await until(() => !$(".toolcard") && ($(".tiers") || $(".wheel") || $(".sp-card")), 30000);
+      await until(() => !$(".toolcard") && ($(".tr-grid") || $(".wheel") || $(".sp-card")), 30000);
       checkScreen(`tool ${i + 1}`);
       await goHome();
     }

@@ -1,15 +1,19 @@
 // ?v= on every local module import is a cache-busting tag shared by index.html and all js/*.js files:
 // the browser must never mix a new entry file with a stale cached module. Bump it everywhere at once.
-import * as store from "./store.js?v=20261206a";
-import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206a";
-import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206a";
+import * as store from "./store.js?v=20261206l";
+import { fetchModels, generateTailoredQuestions, sendChat } from "./ai.js?v=20261206l";
+import { t, setLang, getLang, LANGS, nameOf } from "./i18n.js?v=20261206l";
 import {
   AMINO_UNITS, GENETIC_UNITS, BASES, CHEM, CODONS, GENETIC_CODE, START_CODON,
   aiQueueQuestion, buildAnkiRound, codonsOf, createGenerator, getPracticeTopics,
-  prettyFormula, topicSrsPrefix, translate,
-} from "./questions.js?v=20261206a";
-import { drawStructure } from "./structure.js?v=20261206a";
-import { createSprint } from "./sprint.js?v=20261206a";
+  prettyFormula, topicSrsPrefix,
+} from "./questions.js?v=20261206l";
+import { drawStructure } from "./structure.js?v=20261206l";
+import { createSprint } from "./sprint.js?v=20261206l";
+import {
+  DEFAULT_WINDOW, WINDOW_SIZES, RNA_BASES as TR_BASES, analyze, createAlignment, defaultWindowStart,
+  deleteColumn, editCount, fetchGeneSequence, insertColumn, sanitizeSequence, substituteColumn, windowSlice,
+} from "./translator.js?v=20261206l";
 
 const app = document.getElementById("app");
 const XP_CORRECT = 10;
@@ -419,7 +423,7 @@ function header() {
     h("div", { class: "tools" }, moduleSwitch(), langSwitch(), themeButton(), aiSettingsButton()));
 }
 
-function backHome() { stopTutorChat(); view = "home"; render(); }
+function backHome() { stopTutorChat(); closeTranslatePopover(); view = "home"; render(); }
 
 // header for the standalone tool views (codon wheel, translate & mutate)
 function toolHeader(titleKey, subtitleKey) {
@@ -1201,172 +1205,621 @@ function renderWheel() {
         }, c)))) : h("p", { class: "muted center" }, t("wheel_pick")))));
 }
 
-// --- genetic code: translate & mutate (real TP53 mRNA from Ensembl) ---------------------------------
-// ENST00000269305 = the main TP53 transcript (MANE Select). The Ensembl CDN sometimes answers without
-// a CORS header, so the US mirror is tried as well before giving up. Ensembl returns DNA (T), we show mRNA (U).
-const TP53_CDNA_URLS = [
-  "https://rest.ensembl.org/sequence/id/ENST00000269305?type=cdna;content-type=text/plain",
-  "https://useast.ensembl.org/sequence/id/ENST00000269305?type=cdna;content-type=text/plain",
-];
-const TR_WINDOW = 240;                 // nucleotides shown per reading frame
-let transcript = null;                 // { status, seq, original, firstStart, orfLen, start, frame, win, deleted, lost }
+// --- genetic code: translate & mutate (Ensembl / FASTA / file) --------------------------------------
+// The learner loads a real transcript (Ensembl gene symbol) or any sequence of their own (paste or
+// file). Only the visible window is drawn, because a full human cDNA is thousands of bases long; the
+// alignment itself always covers the whole sequence, so shifting the window or changing the reading
+// frame never loses an edit.
+const TR_PRESETS = ["TP53", "HBB", "CFTR"];
+const TR_HISTORY_MAX = 40;
 
-async function fetchCdna() {
-  let lastError;
-  for (const url of TP53_CDNA_URLS) {
-    try {
-      const res = await fetch(url, { headers: { "Content-Type": "text/plain" } });
-      if (!res.ok) throw new Error(String(res.status));
-      const dna = (await res.text()).replace(/\s+/g, "").toUpperCase();
-      if (!/^[ACGTU]+$/.test(dna)) throw new Error("unexpected sequence");
-      return dna;
-    } catch (e) {
-      lastError = e;
-    }
-  }
-  throw lastError;
-}
+const freshTranscript = () => ({
+  status: "idle",          // idle | ready: there is a sequence to show
+  busy: false,             // a load is in flight
+  attempted: false,
+  source: null,            // "ensembl" | "paste" | "file"
+  symbol: null,
+  transcriptId: null,
+  wild: "",                // the untouched mRNA (U, not T)
+  columns: [],             // the alignment: one slot per base, plus inserted slots
+  frame: 0,                // 0, 1, 2 -> the pills +1, +2, +3
+  orfStart: null,          // index of the first AUG, or null when the sequence has none
+  windowStart: 0,
+  windowLength: DEFAULT_WINDOW,
+  history: [],             // snapshots of `columns`, newest last
+  loadError: null,         // { key, params }
+  geneInput: "",
+  pasteDraft: "",
+  pasteOpen: false,
+});
+
+let transcript = freshTranscript();
+let trDom = null;          // the rendered grid and its parts, rebuilt by renderTranslate
+let trPopover = null;      // { el, off, close }
+let trScrollLeft = 0;      // kept across re-renders so the grid never jumps under the cursor
+let trFocus = null;        // the cell that opened the popover
+
+const transcriptView = () => analyze(transcript.columns, { frame: transcript.frame, orfStart: transcript.orfStart });
+const maxWindowStart = () => Math.max(0, transcript.wild.length - transcript.windowLength);
+// three-letter label used by the amino acid badges ("Met", "STOP")
+const trLabel = one => (one === "*" ? "STOP" : byOne[one]?.three ?? one);
 
 function openTranslate() {
   view = "translate";
-  if (!transcript || transcript.status === "error") loadTranscript();
+  closeTranslatePopover();
+  // the tool still opens on real data; the loader stays available for everything else
+  if (transcript.status === "idle" && !transcript.attempted) loadGene("TP53");
   else render();
 }
 
-async function loadTranscript() {
-  transcript = { status: "loading" };
-  if (view === "translate") render();
+function applySequence(sequence, meta = {}) {
+  const orfStart = sequence.indexOf(START_CODON);
+  transcript.status = "ready";
+  transcript.busy = false;
+  transcript.loadError = null;
+  transcript.source = meta.source ?? "paste";
+  transcript.symbol = meta.symbol ?? null;
+  transcript.transcriptId = meta.transcriptId ?? null;
+  transcript.wild = sequence;
+  transcript.columns = createAlignment(sequence);
+  transcript.orfStart = orfStart < 0 ? null : orfStart;
+  // the reading frame starts on the first AUG, and the window opens a little upstream of it
+  transcript.frame = 0;
+  transcript.windowStart = defaultWindowStart(transcript.orfStart);
+  transcript.windowLength = DEFAULT_WINDOW;
+  transcript.history = [];
+  transcript.pasteDraft = "";
+  transcript.pasteOpen = false;
+  trScrollLeft = 0;
+  closeTranslatePopover();
+  render();
+}
+
+async function loadGene(symbol) {
+  const wanted = String(symbol ?? transcript.geneInput ?? "").trim();
+  transcript.attempted = true;
+  if (!wanted) {
+    transcript.loadError = { key: "tr_err_empty", params: {} };
+    render();
+    return;
+  }
+  transcript.geneInput = wanted;
+  transcript.busy = true;
+  transcript.loadError = null;
+  render();
   try {
-    const seq = (await fetchCdna()).replace(/T/g, "U");
-    const firstStart = seq.indexOf(START_CODON);
-    const orf = firstStart < 0 ? null : translate(seq.slice(firstStart));
-    transcript = {
-      status: "ready", seq, original: seq, firstStart,
-      orfLen: orf && orf.stop != null ? orf.stop : null,    // AUG -> stop distance of the real ORF
-      start: null, frame: null, win: 0, deleted: 0, lost: false,
-    };
+    const gene = await fetchGeneSequence(wanted);
+    applySequence(gene.sequence, { source: "ensembl", symbol: gene.symbol, transcriptId: gene.transcriptId });
   } catch (e) {
-    transcript = { status: "error" };
+    transcript.busy = false;
+    transcript.loadError = {
+      key: e?.code === "notfound" ? "tr_err_notfound" : e?.code === "empty" ? "tr_err_empty" : "tr_err_network",
+      params: { symbol: wanted },
+    };
+    if (view === "translate") render();
   }
-  if (view === "translate") render();
 }
 
-// protein and absolute stop index of the ORF that starts at `start`
-function orfAt(seq, start) {
-  if (start == null) return null;
-  const res = translate(seq.slice(start));
-  return { protein: res.protein, stop: res.stop == null ? null : start + res.stop };
-}
-
-function lockFrame(index) {
-  if (transcript.seq.slice(index, index + 3) !== START_CODON) return;
-  transcript.start = index;
-  transcript.frame = index % 3;
-  transcript.win = Math.max(0, index - 30);
-  transcript.lost = false;
-  render();
-}
-
-function deleteNt(index) {
-  const tr = transcript;
-  if (tr.status !== "ready" || index < 0 || index >= tr.seq.length) return;
-  tr.seq = tr.seq.slice(0, index) + tr.seq.slice(index + 1);
-  tr.deleted += 1;
-  if (tr.start != null) {
-    if (index < tr.start) {
-      tr.start -= 1;                                        // everything before the AUG shifts by one
-      tr.frame = tr.start % 3;                              // ...so the AUG now sits in another reading frame
-    }
-    if (tr.seq.slice(tr.start, tr.start + 3) !== START_CODON) {
-      tr.start = null; tr.frame = null; tr.lost = true;     // the start codon itself was hit
-    } else {
-      // a frameshift usually stops soon: move the window so the new premature stop is visible
-      const orf = orfAt(tr.seq, tr.start);
-      if (orf && orf.stop != null && tr.orfLen != null && (orf.stop - tr.start) < tr.orfLen)
-        tr.win = Math.max(0, Math.min(Math.max(0, tr.seq.length - TR_WINDOW), orf.stop - Math.round(TR_WINDOW * .6)));
-    }
+function loadFromText(text, meta = {}) {
+  const cleaned = sanitizeSequence(text);
+  if (!cleaned.ok) {
+    transcript.loadError = {
+      key: cleaned.error === "empty" ? "tr_err_empty" : "tr_err_invalid",
+      params: { chars: cleaned.invalid.join(" ") },
+    };
+    transcript.busy = false;
+    transcript.pasteOpen = meta.source === "paste" || Boolean(transcript.pasteDraft);
+    if (view === "translate") render();
+    return false;
   }
-  render();
+  applySequence(cleaned.sequence, meta);
+  return true;
 }
 
-function resetTranscript() {
-  const tr = transcript;
-  tr.seq = tr.original; tr.deleted = 0;
-  tr.start = null; tr.frame = null; tr.win = 0; tr.lost = false;
-  render();
+function loadFromFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => loadFromText(String(reader.result ?? ""), {
+    source: "file",
+    symbol: file.name.replace(/\.[^.]+$/, ""),
+  });
+  reader.onerror = () => {
+    transcript.loadError = { key: "tr_err_file", params: { name: file.name } };
+    transcript.busy = false;
+    if (view === "translate") render();
+  };
+  reader.readAsText(file);
 }
 
-// one tier of the 3-frame visualizer: codons of frame `f` inside the visible window
-function tier(tr, f, orf, premature) {
-  const locked = tr.frame === f;
-  const end = Math.min(tr.seq.length, tr.win + TR_WINDOW);
-  const first = tr.win + ((((f - tr.win) % 3) + 3) % 3);     // first codon of this frame inside the window
-  const cells = [];
-  // `i` must be declared in the loop head: every codon captures its own value for the click handlers
-  for (let i = first; i + 3 <= end; i += 3) {
-    const codon = tr.seq.slice(i, i + 3);
-    const one = GENETIC_CODE[codon];
-    const start = codon === START_CODON;
-    const stop = one === "*";
-    const pre = locked && orf && orf.stop === i && (i - tr.start) < tr.orfLen;
-    cells.push(h("span", { class: `codon${start ? " start" : ""}${stop ? " stop" : ""}${pre ? " premature" : ""}` },
-      h("span", { class: "nts" }, [0, 1, 2].map(j => h("button", {
-        class: "nt", title: start ? t("tr_lock") : t("tr_hint"),
-        onclick: () => (start ? lockFrame(i) : deleteNt(i + j)),
-      }, tr.seq[i + j]))),
-      h("span", { class: "aa" }, stop ? "*" : one)));
-    if (pre) cells.push(h("span", { class: "prem-tag" }, t("tr_premature")));
+// --- editing the alignment -------------------------------------------------------------------------
+// Every action replaces `columns` with a new array of (mostly shared) column objects, so the previous
+// array is a valid undo snapshot and nothing in the DOM can ever see a half-applied edit.
+function commitColumns(next) {
+  if (!next || next === transcript.columns) return;
+  transcript.history.push(transcript.columns);
+  if (transcript.history.length > TR_HISTORY_MAX) transcript.history.shift();
+  transcript.columns = next;
+  updateTranslate();
+}
+
+const substituteAt = (index, base) => commitColumns(substituteColumn(transcript.columns, index, base));
+const insertAt = (index, side, base) => commitColumns(insertColumn(transcript.columns, index, side, base));
+const deleteAt = index => commitColumns(deleteColumn(transcript.columns, index));
+
+function undoTranslate() {
+  if (!transcript.history.length) return;
+  transcript.columns = transcript.history.pop();
+  updateTranslate();
+}
+
+function resetTranslate() {
+  if (!editCount(transcript.columns)) return;
+  transcript.columns = createAlignment(transcript.wild);
+  transcript.history = [];
+  updateTranslate();
+}
+
+// --- the sequence loader ---------------------------------------------------------------------------
+function translateLoader() {
+  const geneInput = h("input", {
+    id: "tr-gene", class: "tr-input", type: "text", value: transcript.geneInput,
+    placeholder: t("tr_symbol_placeholder"), autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+    "aria-label": t("tr_ensembl"),
+    oninput: e => { transcript.geneInput = e.target.value; },
+  });
+  const form = h("form", {
+    class: "tr-ens",
+    onsubmit: e => { e.preventDefault(); loadGene(geneInput.value); },
+  },
+    h("label", { class: "tr-field" },
+      h("span", { class: "tr-field-label" }, t("tr_ensembl")), geneInput),
+    h("button", { class: "btn primary", type: "submit", disabled: transcript.busy }, t("tr_fetch")));
+
+  const presets = h("div", { class: "tr-presets" },
+    h("span", { class: "muted" }, t("tr_presets")),
+    TR_PRESETS.map(symbol => h("button", {
+      class: "tr-preset", type: "button", disabled: transcript.busy, onclick: () => loadGene(symbol),
+    }, symbol)));
+
+  const paste = h("details", {
+    class: "tr-paste",
+    open: transcript.pasteOpen,
+    ontoggle: e => { transcript.pasteOpen = e.target.open; },
+  },
+    h("summary", {}, t("tr_paste_summary")),
+    h("textarea", {
+      class: "tr-textarea", rows: "4", spellcheck: "false",
+      placeholder: t("tr_paste_placeholder"), "aria-label": t("tr_paste_summary"),
+      oninput: e => { transcript.pasteDraft = e.target.value; },
+    }, transcript.pasteDraft),
+    h("div", { class: "tr-paste-actions" },
+      h("button", {
+        class: "btn primary", type: "button",
+        onclick: () => loadFromText(transcript.pasteDraft, { source: "paste" }),
+      }, t("tr_load_btn")),
+      h("label", { class: "btn tr-file" }, t("tr_upload"),
+        h("input", {
+          type: "file", accept: ".fasta,.fa,.fna,.txt,text/plain",
+          onchange: e => { loadFromFile(e.target.files?.[0]); e.target.value = ""; },
+        })),
+      h("span", { class: "muted tr-file-hint" }, t("tr_upload_hint"))));
+
+  let status;
+  if (transcript.loadError) {
+    status = h("p", { class: "tr-note bad", role: "alert" }, t(transcript.loadError.key, transcript.loadError.params));
+  } else if (transcript.busy) {
+    status = h("p", { class: "tr-note", role: "status" }, t("tr_looking_up", { symbol: transcript.geneInput }));
+  } else if (transcript.status === "ready") {
+    status = h("p", { class: "tr-note ok", role: "status" }, t("tr_source_ready", { what: sourceLabel() }));
+  } else {
+    status = h("p", { class: "tr-note muted" }, t("tr_source_hint"));
   }
-  return h("div", { class: `tier${locked ? " on" : ""}` },
-    h("div", { class: "tier-head" },
-      h("b", {}, t("tr_frame", { n: f + 1 })),
-      locked ? h("span", { class: "state" }, icon("lock", 13), t("tr_locked")) : null),
-    h("div", { class: "seq-row" }, cells.length ? cells : h("span", { class: "muted" }, "…")));
+
+  return h("section", { class: "block tr-loader" }, form, presets, paste, status);
+}
+
+function sourceLabel() {
+  const name = transcript.symbol ?? t("tr_source_" + (transcript.source ?? "paste"));
+  return [name, transcript.transcriptId, `${transcript.wild.length} nt`].filter(Boolean).join(" · ");
 }
 
 function renderTranslate() {
-  const tr = transcript;
-  if (!tr || tr.status === "loading")
-    return app.replaceChildren(h("div", { class: "page" }, toolHeader("tool_translate", "tr_summary"),
-      h("p", { class: "muted" }, t("tr_loading"))));
-  if (tr.status === "error")
-    return app.replaceChildren(h("div", { class: "page" }, toolHeader("tool_translate", "tr_summary"),
-      h("section", { class: "block" }, h("p", {}, t("tr_error")),
-        h("button", { class: "btn primary", onclick: loadTranscript }, t("tr_retry")))));
-
-  const orf = orfAt(tr.seq, tr.start);
-  const premature = Boolean(orf && orf.stop != null && tr.orfLen && (orf.stop - tr.start) < tr.orfLen);
-  const maxWin = Math.max(0, tr.seq.length - TR_WINDOW);
-  const shift = d => { tr.win = Math.min(maxWin, Math.max(0, tr.win + d)); render(); };
-
-  const meta = h("div", { class: "chips" },
-    h("span", { class: "chip" }, h("b", {}, String(tr.seq.length)), h("span", { class: "muted" }, "nt")),
-    h("span", { class: "chip" }, h("b", {}, String(tr.deleted)), h("span", { class: "muted" }, t("tr_deleted"))),
-    h("span", { class: "chip" }, tr.frame == null ? t("tr_unlocked") : t("tr_locked")),
-    premature ? h("span", { class: "chip bad" }, t("tr_premature")) : null);
-
-  const nav = h("div", { class: "tr-nav" },
-    h("button", { class: "btn", disabled: tr.win <= 0, onclick: () => shift(-TR_WINDOW) }, `◀ ${t("tr_prev")}`),
-    h("span", { class: "muted" }, t("tr_window", { from: tr.win + 1, to: Math.min(tr.seq.length, tr.win + TR_WINDOW), len: tr.seq.length })),
-    h("button", { class: "btn", disabled: tr.win >= maxWin, onclick: () => shift(TR_WINDOW) }, `${t("tr_next")} ▶`));
-
-  const actions = h("div", { class: "tr-actions" },
-    h("button", { class: "btn", disabled: tr.deleted === 0, onclick: resetTranscript }, t("tr_reset")),
-    tr.start != null
-      ? h("button", { class: "btn", onclick: () => { tr.start = null; tr.frame = null; render(); } }, t("tr_unlock"))
-      : h("button", { class: "btn", disabled: tr.firstStart < 0, onclick: () => lockFrame(tr.seq.indexOf(START_CODON)) }, t("tr_jump")));
-
-  const protein = orf ? h("div", { class: "protein" },
-    h("div", { class: "prot-head" }, h("b", {}, t("tr_aa")), h("span", { class: "muted" }, t("tr_len", { n: orf.protein.length }))),
-    h("div", { class: "prot-seq" }, orf.protein)) : null;
-
+  closeTranslatePopover();
+  trScrollLeft = trDom?.grid?.scrollLeft ?? trScrollLeft;   // the view must not jump when the page is rebuilt
+  trDom = null;
   app.replaceChildren(h("div", { class: "page" },
     toolHeader("tool_translate", "tr_summary"),
-    h("section", { class: "block" },
-      meta,
-      h("p", { class: "muted" }, tr.lost ? t("tr_lost") : t("tr_hint")),
-      h("div", { class: "tiers" }, [0, 1, 2].map(f => tier(tr, f, orf, premature))),
-      nav, actions, protein)));
+    translateLoader(),
+    transcript.status === "ready" ? translateWorkspace() : null));
+  if (trDom?.grid) trDom.grid.scrollLeft = trScrollLeft;
+}
+
+const shiftWindow = direction => {
+  const step = Math.max(3, Math.round(transcript.windowLength / 3));
+  transcript.windowStart = Math.max(0, Math.min(maxWindowStart(), transcript.windowStart + direction * step));
+  updateTranslate();
+};
+
+function translateControls() {
+  const pills = [0, 1, 2].map(frame => h("button", {
+    class: "tr-pill", type: "button", "aria-pressed": "false",
+    onclick: () => { transcript.frame = frame; updateTranslate(); },
+  }, `+${frame + 1}`));
+  const windowLabel = h("span", { class: "tr-window-label" });
+  const prev = h("button", { class: "btn tr-small", type: "button", "aria-label": t("tr_prev"), onclick: () => shiftWindow(-1) }, "◀");
+  const next = h("button", { class: "btn tr-small", type: "button", "aria-label": t("tr_next"), onclick: () => shiftWindow(1) }, "▶");
+  const lengths = h("select", {
+    class: "tr-select", "aria-label": t("tr_window_len"),
+    onchange: e => { transcript.windowLength = Number(e.target.value); updateTranslate(); },
+  }, WINDOW_SIZES.map(size => h("option", { value: size, selected: size === transcript.windowLength }, t("tr_nt", { n: size }))));
+  const undoBtn = h("button", { class: "btn", type: "button", onclick: undoTranslate }, t("tr_undo"));
+  const resetBtn = h("button", { class: "btn", type: "button", onclick: resetTranslate }, t("tr_reset"));
+
+  const el = h("div", { class: "tr-controls" },
+    h("div", { class: "tr-control" },
+      h("span", { class: "tr-control-label" }, t("tr_frames")),
+      h("div", { class: "tr-pills", role: "group", "aria-label": t("tr_frames") }, pills)),
+    h("div", { class: "tr-control" },
+      h("span", { class: "tr-control-label" }, t("tr_window_len")),
+      h("div", { class: "tr-window-nav" }, prev, windowLabel, next, lengths)),
+    h("div", { class: "tr-control tr-actions" }, undoBtn, resetBtn));
+  return { el, pills, windowLabel, prev, next, lengths, undoBtn, resetBtn };
+}
+
+function translateWorkspace() {
+  const wtRow = h("div", { class: "tr-row tr-nt-row wt" });
+  const wtAaRow = h("div", { class: "tr-row tr-aa-row wt" });
+  const mutRow = h("div", { class: "tr-row tr-nt-row mut" });
+  const mutAaRow = h("div", { class: "tr-row tr-aa-row mut" });
+  const grid = h("div", {
+    class: "tr-grid", tabindex: "0", role: "group", "aria-label": t("tr_grid_label"),
+    onscroll: e => { trScrollLeft = e.currentTarget.scrollLeft; },
+  },
+    h("div", { class: "tr-grid-inner" },
+      h("div", { class: "tr-track-tag wt" }, t("tr_track_wt")),
+      wtRow, wtAaRow,
+      h("div", { class: "tr-track-tag mut" }, t("tr_track_mut")),
+      mutRow, mutAaRow));
+  const meta = h("div", { class: "chips tr-meta" });
+  const banner = h("div", { class: "tr-banner", role: "status", "aria-live": "polite" });
+  const controls = translateControls();
+
+  trDom = {
+    grid, wtRow, wtAaRow, mutRow, mutAaRow, meta, banner, controls,
+    wtCells: new Map(), mutCells: new Map(), wtAaCells: new Map(), mutAaCells: new Map(),
+  };
+  patchTranslate();
+
+  return h("section", { class: "block tr-tool" },
+    controls.el, meta, banner, grid,
+    h("p", { class: "muted tr-hint" }, t("tr_hint")));
+}
+
+// --- patching the grid in place (no re-mount, so the transitions can play) --------------------------
+function updateTranslate() {
+  if (view !== "translate" || !trDom || transcript.status !== "ready") return renderTranslate();
+  const left = trDom.grid.scrollLeft;
+  patchTranslate();
+  trDom.grid.scrollLeft = left;
+  trScrollLeft = left;
+}
+
+function patchTranslate() {
+  const state = transcriptView();
+  const win = windowSlice(state.cells, transcript.windowStart, transcript.windowLength);
+  const visible = win.cells;
+
+  trDom.grid.style.setProperty("--tr-cols", String(Math.max(1, visible.length)));
+  patchNucleotideRow(trDom.wtRow, trDom.wtCells, visible, "wt", state);
+  patchNucleotideRow(trDom.mutRow, trDom.mutCells, visible, "mut", state);
+  patchAminoRow(trDom.wtAaRow, trDom.wtAaCells, "wt", state, win);
+  patchAminoRow(trDom.mutAaRow, trDom.mutAaCells, "mut", state, win);
+
+  trDom.meta.replaceChildren(...translateChips(state));
+  trDom.banner.replaceChildren(...translateBanner(state));
+
+  trDom.controls.pills.forEach((pill, frame) => {
+    pill.classList.toggle("on", transcript.frame === frame);
+    pill.setAttribute("aria-pressed", transcript.frame === frame ? "true" : "false");
+  });
+  trDom.controls.windowLabel.textContent = t("tr_window", {
+    from: win.from + 1, to: win.to + 1, len: transcript.wild.length,
+  });
+  trDom.controls.prev.disabled = transcript.windowStart <= 0;
+  trDom.controls.next.disabled = transcript.windowStart >= maxWindowStart();
+  trDom.controls.undoBtn.disabled = transcript.history.length === 0;
+  trDom.controls.resetBtn.disabled = state.edits === 0;
+}
+
+// keyed reconciliation: a cell that keeps its column keeps its element, so a changed class animates
+function syncChildren(parent, nodes) {
+  let cursor = parent.firstChild;
+  for (const node of nodes) {
+    if (node === cursor) cursor = cursor.nextSibling;
+    else parent.insertBefore(node, cursor);
+  }
+  while (cursor) {
+    const next = cursor.nextSibling;
+    cursor.remove();
+    cursor = next;
+  }
+}
+
+function patchNucleotideRow(rowEl, cache, visible, track, state) {
+  const keep = new Set(visible.map(cell => cell.id));
+  const wanted = [];
+  for (const cell of visible) {
+    let el = cache.get(cell.id);
+    if (!el) {
+      el = h("button", {
+        class: "tr-nt", type: "button",
+        onclick: e => openMutationPopover(Number(e.currentTarget.dataset.col), e.currentTarget),
+      });
+      cache.set(cell.id, el);
+    }
+    const base = track === "wt" ? cell.wt : cell.mut;
+    const text = base ?? "–";
+    if (el.textContent !== text) el.textContent = text;
+    const cls = nucleotideClass(cell, track, state);
+    if (el.className !== cls) el.className = cls;
+    const title = t("tr_cell_title", { pos: cell.wtPos == null ? "–" : cell.wtPos + 1, base: text });
+    if (el.title !== title) el.title = title;
+    el.dataset.col = String(cell.col);
+    wanted.push(el);
+  }
+  for (const id of [...cache.keys()]) if (!keep.has(id)) cache.delete(id);
+  syncChildren(rowEl, wanted);
+}
+
+function nucleotideClass(cell, track, state) {
+  const classes = ["tr-nt", track];
+  const base = track === "wt" ? cell.wt : cell.mut;
+  const codon = track === "wt" ? cell.wtCodon : cell.mutCodon;
+  const offset = track === "wt" ? cell.wtPosInCodon : cell.mutPosInCodon;
+  const aa = track === "wt" ? cell.wtAa : cell.mutAa;
+  if (base == null) classes.push("gap");
+  if (codon == null) classes.push("outside");
+  else {
+    classes.push(`p${offset}`);
+    if (offset === 0) classes.push("c-start");
+    if (offset === 2) classes.push("c-end");
+    if (codon === 0 && aa === "M") classes.push("start");
+    if (aa === "*") classes.push("stop");
+  }
+  if (track === "wt") {
+    if (cell.ins) classes.push("spacer");
+    if (cell.edited) classes.push("ref-edit");
+    if (cell.wtCodon != null && state.changed.wt.has(cell.wtCodon)) classes.push("hit");
+  } else if (cell.ins) classes.push("ins");
+  else if (cell.mut == null) classes.push("del");
+  else if (cell.edited) classes.push("sub");
+  if (cell.mutCodon != null && state.changed.mut.has(cell.mutCodon)) classes.push("hit");
+  return classes.join(" ");
+}
+
+function patchAminoRow(rowEl, cache, track, state, win) {
+  const codons = track === "wt" ? state.codons.wt : state.codons.mut;
+  const wanted = [];
+  const keep = new Set();
+  for (const codon of codons) {
+    const from = Math.max(codon.startCol, win.start);
+    const to = Math.min(codon.endCol, win.end - 1);
+    if (to < from) continue;
+    const label = codon.aa == null ? "…" : trLabel(codon.aa);
+    let badge = cache.get(codon.index);
+    if (!badge) {
+      badge = h("span", { class: "tr-aa" });
+      cache.set(codon.index, badge);
+    }
+    if (badge.textContent !== label) badge.textContent = label;
+    const cls = aminoClass(codon, track, state);
+    if (badge.className !== cls) badge.className = cls;
+    const column = `grid-column:${from - win.start + 1} / span ${to - from + 1}`;
+    if (badge.getAttribute("style") !== column) badge.setAttribute("style", column);
+    const title = t("tr_codon_title", { n: codon.index + 1, bases: codon.bases, aa: label });
+    if (badge.title !== title) badge.title = title;
+    badge.dataset.codon = String(codon.index);
+    keep.add(codon.index);
+    wanted.push(badge);
+  }
+  for (const index of [...cache.keys()]) if (!keep.has(index)) cache.delete(index);
+  syncChildren(rowEl, wanted);
+}
+
+function aminoClass(codon, track, state) {
+  const classes = ["tr-aa", track];
+  const consequence = state.consequence;
+  if (codon.aa === "*") classes.push("stop");
+  if (codon.bases.length < 3) classes.push("partial");
+  if (track === "wt") {
+    if (state.changed.wt.has(codon.index)) classes.push("hit");
+  } else {
+    const reason = state.changed.mut.get(codon.index);
+    if (reason) classes.push("hit", reason);
+  }
+  if (track === "mut" && consequence.stopCodon === codon.index) classes.push("premature");
+  return classes.join(" ");
+}
+
+// --- live consequence and peptide diff ---------------------------------------------------------------
+function translateChips(state) {
+  const source = transcript.symbol ?? t("tr_source_" + (transcript.source ?? "paste"));
+  const chips = [
+    h("span", { class: "chip" },
+      h("b", {}, source),
+      transcript.transcriptId ? h("span", { class: "muted" }, transcript.transcriptId) : null),
+    h("span", { class: "chip" }, h("b", {}, String(transcript.wild.length)), h("span", { class: "muted" }, "nt")),
+    h("span", { class: "chip" }, h("b", {}, String(state.edits)), h("span", { class: "muted" }, t("tr_changes"))),
+    h("span", { class: "chip" }, h("span", { class: "muted" }, t("tr_protein_len", { n: state.wtProtein.length }))),
+  ];
+  const consequence = state.consequence;
+  if (consequence.status === "nonsense" || (consequence.status === "frameshift" && state.mutStop != null)) {
+    // the number belongs to the stop codon, which after a frameshift sits far behind the first edit
+    const stopAt = consequence.status === "nonsense" ? consequence.codon
+      : state.mutStop != null ? state.mutStop + 1 : null;
+    chips.push(h("span", { class: "chip bad" }, t("tr_premature"),
+      stopAt ? h("span", { class: "muted" }, `#${stopAt}`) : null));
+  }
+  return chips;
+}
+
+function translateBanner(state) {
+  const consequence = state.consequence;
+  const label = consequence.status === "nonsense"
+    ? t("tr_c_nonsense", { n: consequence.codon ?? "?" })
+    : t("tr_c_" + consequence.status);
+  return [
+    h("div", { class: "tr-verdict" },
+      h("span", { class: `tr-badge ${consequence.status}` }, label),
+      h("span", { class: "tr-verdict-note" }, verdictNote(state))),
+    peptideStrip(state),
+  ];
+}
+
+function verdictNote(state) {
+  const consequence = state.consequence;
+  if (consequence.status === "wild") return t("tr_verdict_none");
+  if (consequence.outsideOrf) return t("tr_verdict_outside");
+  const index = consequence.hitCodon ?? (consequence.codon == null ? null : consequence.codon - 1);
+  if (consequence.status === "frameshift") return t("tr_verdict_codon", { n: index == null ? "?" : index + 1 });
+  const wtCodon = state.codons.wt.find(codon => codon.index === index);
+  const mutCodon = state.codons.mut.find(codon => codon.index === index);
+  const from = wtCodon?.aa ? trLabel(wtCodon.aa) : "?";
+  const to = consequence.status === "nonsense" ? "STOP" : mutCodon?.aa ? trLabel(mutCodon.aa) : "?";
+  return t("tr_verdict_change", { n: index == null ? "?" : index + 1, from, to });
+}
+// a compact window of both chains around the residue where they part company
+function peptideStrip(state) {
+  const { wtProtein, mutProtein, consequence, wtStop, mutStop } = state;
+  const longest = Math.max(wtProtein.length, mutProtein.length);
+  const at = consequence.divergeAt;
+  let from = 0;
+  let to = Math.min(longest, 24);
+  if (at != null) {
+    from = Math.max(0, Math.min(at - 9, longest - 22));
+    to = Math.min(longest, from + 22);
+    if (to < at + 3) {
+      to = Math.min(longest, at + 3);
+      from = Math.max(0, to - 22);
+    }
+  }
+
+  const row = (protein, stop, kind) => {
+    const parts = [];
+    if (from > 0) parts.push(h("span", { class: "tr-pep-ellipsis" }, "…"));
+    let stopped = false;
+    for (let i = from; i < to; i += 1) {
+      const aa = protein[i];
+      const isStop = stop != null && i === stop;
+      const hit = kind === "mut" && at != null && i === at;
+      parts.push(h("span", {
+        class: `tr-pep-aa${hit ? ` hit ${consequence.status}` : ""}${aa ? "" : " empty"}${isStop ? " stop" : ""}`,
+      }, isStop ? "*" : aa ?? "·"));
+      if (isStop) { stopped = true; break; }
+    }
+    if (!stopped && to < protein.length) parts.push(h("span", { class: "tr-pep-ellipsis" }, "…"));
+    return h("div", { class: `tr-pep-row ${kind}` },
+      h("span", { class: "tr-pep-tag" }, kind === "wt" ? t("tr_pep_wt") : t("tr_pep_mut")),
+      h("span", { class: "tr-pep-seq" }, parts));
+  };
+
+  return h("div", { class: "tr-peptide" },
+    row(wtProtein, wtStop, "wt"),
+    row(mutProtein, mutStop, "mut"),
+    h("details", { class: "tr-fullprot" },
+      h("summary", {}, t("tr_full_wt", { n: wtProtein.length })),
+      h("div", { class: "prot-seq" }, wtProtein)));
+}
+
+// --- the click-to-mutate popover ---------------------------------------------------------------------
+function openMutationPopover(colIndex, anchorEl) {
+  closeTranslatePopover();
+  const state = transcriptView();
+  const cell = state.cells[colIndex];
+  if (!cell) return;
+  trFocus = anchorEl;
+
+  const run = action => { closeTranslatePopover(); action(); };
+  const substituteButton = base => h("button", {
+    class: `tr-pop-btn${cell.mut === base ? " on" : ""}`, type: "button",
+    disabled: cell.mut === base, "aria-label": `${t("tr_substitute")} ${base}`,
+    onclick: () => run(() => substituteAt(colIndex, base)),
+  }, base);
+  const insertButton = (base, side) => h("button", {
+    class: "tr-pop-btn", type: "button", "aria-label": `${t("tr_insert_" + side)} ${base}`,
+    onclick: () => run(() => insertAt(colIndex, side, base)),
+  }, `+${base}`);
+
+  const pop = h("div", { class: "tr-popover", role: "dialog", "aria-label": t("tr_mutate") },
+    h("div", { class: "tr-pop-head" },
+      h("b", {}, cell.wtPos == null ? t("tr_inserted") : t("tr_pos", { n: cell.wtPos + 1 })),
+      h("span", { class: "muted" }, cell.mut == null ? t("tr_deleted_short")
+        : cell.edited ? `${cell.wt ?? "–"} → ${cell.mut}` : t("tr_base", { base: cell.mut }))),
+    h("div", { class: "tr-pop-sec" },
+      h("b", { class: "tr-pop-label" }, t("tr_substitute")),
+      h("div", { class: "tr-pop-row" }, TR_BASES.map(substituteButton))),
+    h("div", { class: "tr-pop-sec" },
+      h("b", { class: "tr-pop-label" }, t("tr_insert_before")),
+      h("div", { class: "tr-pop-row" }, TR_BASES.map(base => insertButton(base, "before")))),
+    h("div", { class: "tr-pop-sec" },
+      h("b", { class: "tr-pop-label" }, t("tr_insert_after")),
+      h("div", { class: "tr-pop-row" }, TR_BASES.map(base => insertButton(base, "after")))),
+    h("button", {
+      class: "tr-pop-del", type: "button", disabled: cell.mut == null,
+      onclick: () => run(() => deleteAt(colIndex)),
+    }, t("tr_delete")));
+
+  document.body.append(pop);
+  // anchored to the clicked base: it follows that base while the grid scrolls and never covers it
+  const place = () => {
+    const rect = anchorEl.getBoundingClientRect();
+    const width = pop.offsetWidth;
+    const height = pop.offsetHeight;
+    const left = Math.min(window.innerWidth - width - 8, Math.max(8, rect.left + rect.width / 2 - width / 2));
+    const below = rect.bottom + 8;
+    const top = below + height > window.innerHeight - 8 ? Math.max(8, rect.top - height - 8) : below;
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  };
+  place();
+
+  const onPointer = e => { if (!pop.contains(e.target)) closeTranslatePopover(); };
+  const onKey = e => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();     // the first Escape closes the menu, the next one leaves the tool
+    closeTranslatePopover();
+  };
+  const onViewport = () => {
+    if (!anchorEl.isConnected) return closeTranslatePopover();
+    place();
+  };
+  document.addEventListener("pointerdown", onPointer, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("resize", onViewport);
+  window.addEventListener("scroll", onViewport, true);
+
+  trPopover = {
+    el: pop,
+    off: () => {
+      document.removeEventListener("pointerdown", onPointer, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onViewport);
+      window.removeEventListener("scroll", onViewport, true);
+    },
+  };
+  pop.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+}
+
+function closeTranslatePopover() {
+  if (!trPopover) return false;
+  const { el, off } = trPopover;
+  off();
+  el.remove();
+  trPopover = null;
+  if (trFocus?.isConnected) trFocus.focus({ preventScroll: true });
+  trFocus = null;
+  return true;
 }
 
 // --- amino acids: letter sprint ----------------------------------------------------------------------
@@ -1453,6 +1906,7 @@ function renderSprint() {
 // --- main -----------------------------------------------------------------------------------------------------
 function render() {
   if (view !== "sprint") stopSprintTimer();
+  if (view !== "translate") closeTranslatePopover();   // the menu belongs to the tool, not the page
   if (view === "lesson" && session) renderLesson();
   else if (view === "result" && session) renderResult();
   else if (view === "wheel") renderWheel();
